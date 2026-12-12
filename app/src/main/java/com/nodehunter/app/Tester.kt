@@ -33,6 +33,7 @@ class Config(
     val maxCandidates: Int = 0,     // 0 = 自动：至少 600，且随目标数放大（target×20）
     val workers: Int = 3,           // 同时运行的 Xray 进程数（并发太高会互相抢端口/抢 CPU）
     val startupTimeoutMs: Int = 8000, // Xray 冷启动等待上限
+    val verbose: Boolean = false,   // 诊断模式：逐个节点输出完整错误原文
 )
 
 object Tester {
@@ -44,17 +45,22 @@ object Tester {
         "https://doh.pub/dns-query",
     )
 
-    /** 从 Xray 输出里挑出真正的错误行；版本横幅等正常输出不算错误。 */
-    private fun pickError(raw: String): String {
-        val keys = listOf(
-            "error", "failed", "refused", "invalid", "rejected", "unsupported",
-            "no such host", "timeout", "panic", "bind", "already in use", "cannot",
-        )
-        val hit = raw.lineSequence().map { it.trim() }
-            .filter { l -> l.isNotEmpty() && keys.any { l.contains(it, ignoreCase = true) } }
+    /**
+     * 取 Xray 的真实报错。用「排除法」而不是关键词白名单：
+     * 正常启动只有版本横幅那两三行，其余输出基本都是错误/警告。
+     * （上一版用白名单，导致 unknown field、fork failed 这类真实错误被过滤成空白。）
+     */
+    private fun pickError(raw: String): String =
+        raw.lineSequence().map { it.trim() }
+            .filter { l ->
+                l.isNotEmpty() &&
+                    !l.startsWith("Xray ") &&
+                    !l.contains("Penetrates Everything") &&
+                    !l.startsWith("A unified platform")
+            }
             .distinct()
-        return hit.joinToString(" | ").take(300)
-    }
+            .joinToString(" | ")
+            .take(500)
 
     private fun isIp(s: String): Boolean =
         s.matches(Regex("""\d+\.\d+\.\d+\.\d+""")) || s.contains(':')
@@ -188,9 +194,22 @@ object Tester {
         } catch (_: Exception) {}
     }.apply { isDaemon = true }.also { it.start() }
 
+    /**
+     * 彻底回收子进程。只用 destroy() 不 waitFor() 会留下僵尸进程，
+     * 累计几百个后 fork 会失败，表现就是大量"Xray 启动失败"。
+     * 同时必须关掉三根管道，否则文件描述符泄漏（Too many open files）。
+     */
     private fun stop(proc: Process) {
-        proc.destroy()
-        try { if (!proc.waitFor(1, TimeUnit.SECONDS)) proc.destroyForcibly() } catch (_: Exception) {}
+        try { proc.destroy() } catch (_: Exception) {}
+        try {
+            if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) {
+                try { proc.destroyForcibly() } catch (_: Exception) {}
+                try { proc.waitFor(1500, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+        try { proc.inputStream.close() } catch (_: Exception) {}
+        try { proc.errorStream?.close() } catch (_: Exception) {}
+        try { proc.outputStream.close() } catch (_: Exception) {}
     }
 
     /** 核心自检：用最简单的 http+freedom 配置启动一次 Xray，确认内核能被执行并监听端口。 */
@@ -266,8 +285,11 @@ object Tester {
                             val err = testOne(ctx, xray, n, cfg) { reportError(it) }
                             if (err == null && n.realMs in 1..cfg.maxRealMs && n.mbps >= cfg.minMbps) {
                                 synchronized(lock) { if (passed.size < cfg.target) { passed.add(n); onPass(n) } }
-                            } else if (err != null) fail(err)
-                            else fail("未达标(${n.realMs}ms/${"%.1f".format(n.mbps)}Mbps)")
+                            } else if (err != null) {
+                                // 分组统计用简短原因，诊断模式额外打印每个节点的完整报错
+                                fail(err.substringBefore(" :: "))
+                                if (cfg.verbose) onDiag("✗ ${n.protocol} ${n.host}:${n.port} → ${err.substringAfter(" :: ", "")}")
+                            } else fail("未达标(${n.realMs}ms/${"%.1f".format(n.mbps)}Mbps)")
                         } catch (e: CancellationException) { throw e } catch (_: Exception) { fail("异常") }
                         onProgress(tested.incrementAndGet(), list.size, synchronized(lock) { passed.size })
                     }
@@ -319,10 +341,12 @@ object Tester {
         drain(proc, out)
         try {
             if (!waitPort(port, cfg.startupTimeoutMs, proc)) {
-                val msg = synchronized(out) { out.toString() }
+                val raw = synchronized(out) { out.toString() }
                 val code = try { proc.exitValue().toString() } catch (_: Exception) { "未知" }
-                reportError(msg.ifBlank { "Xray 进程提前退出，退出码 $code" })
-                return "Xray 启动失败"
+                val detail = pickError(raw)
+                reportError(raw.ifBlank { "进程提前退出，退出码 $code" })
+                return if (detail.isBlank()) "Xray 启动失败 :: 无任何输出，退出码 $code"
+                else "Xray 启动失败 :: $detail"
             }
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
 
