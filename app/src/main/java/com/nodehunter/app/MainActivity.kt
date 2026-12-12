@@ -36,9 +36,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -65,9 +70,12 @@ class MainActivity : Activity() {
     private var plainLinks = ""
     // TCP 初筛通过的原始分享链接（换行分隔），用于整合成订阅包
     private var prescreenLinks = ""
-    // 节点清单用：本轮合格节点 / 本轮 TCP 可通节点
+    // 节点清单用：本轮合格节点 / 本轮 TCP 可通节点 / 本轮真实可通节点
     private var lastPassed: List<Node> = emptyList()
     private var lastCand: List<Node> = emptyList()
+    private var lastRealAll: List<Node> = emptyList()
+    private val realOkList = java.util.Collections.synchronizedList(ArrayList<Node>())
+    private var realThreshold = 600
     // IP → 国家代码缓存（ip-api 批量查询结果）
     private val geoCache = HashMap<String, String>()
     private val prefs by lazy { getSharedPreferences("nh", MODE_PRIVATE) }
@@ -293,7 +301,7 @@ class MainActivity : Activity() {
         // 合并成一个「导出合格」菜单；「初筛订阅」保留（导出 TCP 初筛那批）。
         btns.addView(b("节点清单") { showNodeList() })
         btns.addView(b("导出合格") { exportResult() })
-        btns.addView(b("初筛订阅") { exportPrescreen() })
+        btns.addView(b("真实订阅") { exportReal() })
         root.addView(btns)
 
         // 日志操作同样合并：「复制 / 存txt / 全屏」收进「导出日志」菜单
@@ -394,14 +402,15 @@ class MainActivity : Activity() {
             log("TCP≤${cfg.maxTcpMs}ms：${cand.size} 个")
             if (cand.isEmpty()) { tvStatus.text = "没有节点通过 TCP 初筛，可放宽阈值"; return }
             lastCand = cand
-
-            // 初筛订阅包：把所有通过 TCP 初筛的节点整合成标准订阅内容。
-            // 在 Xray 真实测速之前就生成，后续阶段失败/被停止也不影响导出。
+            // TCP 通只说明端口开着，不代表能用（实测 112 个 TCP 通里 0 个能转发），
+            // 所以不再提供"初筛订阅"，只把它当作省时间的前置过滤。
             prescreenLinks = cand.joinToString("\n") { it.raw }
             prefs.edit().putString("prescreen", prescreenLinks).apply()
-            log("初筛订阅包已就绪：${cand.size} 个节点（点「初筛订阅」导出，可导入 Hiddify / v2rayNG）")
+            log("TCP 初筛 ${cand.size} 个（仅代表端口开着；能不能用要看下面的真实测试）")
 
             // 3 真实链路
+            realOkList.clear()
+            realThreshold = cfg.maxRealMs
             val res = Tester.realStage(this, cand, cfg,
                 onProgress = { d, t, p ->
                     runOnUiThread { tvStatus.text = "③ 真实测速 $d/$t，已合格 $p/${cfg.target}"; progress.progress = d * 100 / t }
@@ -410,7 +419,8 @@ class MainActivity : Activity() {
                     found.add(n)
                     log("✔ ${n.protocol} ${n.host}:${n.port}  ${n.realMs}ms  ${"%.1f".format(n.mbps)}Mbps")
                 },
-                onDiag = { log(it) })
+                onDiag = { log(it) },
+                onLatencyOk = { n -> realOkList.add(n) })
             finish(res, diag = diag)
         } catch (e: kotlinx.coroutines.CancellationException) {
             // 用户点停止：保留已测到的合格节点
@@ -425,6 +435,11 @@ class MainActivity : Activity() {
     }
 
     private fun finish(res: List<Node>, stopped: Boolean = false, diag: Boolean = false) {
+        // 快照本轮"真实可通"的节点（去重，按延迟升序）
+        lastRealAll = synchronized(realOkList) {
+            val seen = HashSet<String>()
+            realOkList.filter { seen.add(it.key) }.sortedBy { it.realMs }
+        }
         lastPassed = res
         val links = res.mapIndexed { i, n ->
             n.shareLink("NH-%02d-%dms-%.0fMbps".format(i + 1, n.realMs, n.mbps))
@@ -434,7 +449,8 @@ class MainActivity : Activity() {
         tvStatus.text = if (diag) {
             "诊断完成：前 20 个节点的完整报错见下方日志"
         } else (if (stopped) "已停止，" else "完成，") +
-                "合格节点 ${res.size} 个（延迟≤${etReal.text}ms 且 下行≥${etMbps.text}Mbps）"
+                "合格 ${res.size} 个 · 真实可通 ${lastRealAll.size} 个" +
+                "（阈值：延迟≤${etReal.text}ms 下行≥${etMbps.text}Mbps）"
         tvResult.text = plainLinks
         progress.progress = 100
     }
@@ -458,20 +474,42 @@ class MainActivity : Activity() {
         Toast.makeText(this, "已在顶部添加 ${add.size} 条", Toast.LENGTH_SHORT).show()
     }
 
-    /** 把 TCP 初筛通过的节点整合成订阅包并导出 */
-    private fun exportPrescreen() {
-        if (prescreenLinks.isEmpty()) {
-            Toast.makeText(this, "还没有初筛结果，请先跑一次测试", Toast.LENGTH_SHORT).show(); return
+    /**
+     * 真实测试订阅：只收"隧道真的把流量送到目标"的节点。
+     * 与原来的初筛订阅的区别——TCP 通只代表端口开着，实测下来 112 个 TCP 通里 0 个能用；
+     * 真实延迟有值才说明这个节点真的在转发。
+     */
+    private fun exportReal() {
+        val ok = lastRealAll.sortedBy { it.realMs }
+        if (ok.isEmpty()) {
+            Toast.makeText(
+                this,
+                "真实测试没有可用节点：TCP 能通的节点里，没有一个真的把流量转发出去",
+                Toast.LENGTH_LONG
+            ).show(); return
         }
-        val count = prescreenLinks.lines().size
-        val b64 = Base64.encodeToString(prescreenLinks.toByteArray(), Base64.NO_WRAP)
+        // 按当时使用的延迟阈值筛选；超阈值的只统计不导出，避免把 5 秒的节点塞进订阅
+        val usable = ok.filter { it.realMs in 1..realThreshold }
+        if (usable.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("真实可通 ${ok.size} 个，但都超过 ${realThreshold}ms")
+                .setMessage("最快的一个是 ${ok.first().realMs}ms。\n\n把「真实延迟 ≤」调到 ${ok.first().realMs} 以上再跑一次，就能导出这些节点——它们确实能通，只是慢。")
+                .setPositiveButton("知道了", null)
+                .show(); return
+        }
+        val links = usable.mapIndexed { i, n ->
+            n.shareLink("RT-%02d-%dms%s".format(
+                i + 1, n.realMs, if (n.mbps > 0) "-%.0fMbps".format(n.mbps) else ""))
+        }.joinToString("\n")
+        val count = usable.size
+        val b64 = Base64.encodeToString(links.toByteArray(), Base64.NO_WRAP)
         AlertDialog.Builder(this)
-            .setTitle("初筛订阅包（$count 个节点）")
+            .setTitle("真实测试订阅（$count 个，按延迟排序）")
             .setItems(arrayOf("复制 Base64 订阅内容", "复制明文链接列表", "分享明文链接")) { _, which ->
                 when (which) {
                     0 -> copy(b64, "已复制订阅内容（$count 个），可在 Hiddify / v2rayNG 里选「从剪贴板导入」")
-                    1 -> copy(prescreenLinks, "已复制 $count 条明文链接")
-                    2 -> shareText(prescreenLinks, "分享初筛订阅")
+                    1 -> copy(links, "已复制 $count 条明文链接")
+                    2 -> shareText(links, "分享真实测试订阅")
                 }
             }.show()
     }
@@ -603,8 +641,14 @@ class MainActivity : Activity() {
     }
 
     /** 把 IP 批量换成国家代码：ip-api 免费批量接口，一次最多 100 个 */
+    /**
+     * 归属地查询。先用 ip-api 批量接口（明文 HTTP，已在 Manifest 打开 usesCleartextTraffic），
+     * 全部失败时退到 HTTPS 逐个查（ipwho.is），避免"一次接口不通就全是白旗"。
+     */
     private suspend fun lookupGeo(ips: List<String>) = withContext(Dispatchers.IO) {
         val todo = ips.map { it.trim() }.filter { it.isNotEmpty() && !geoCache.containsKey(it) }.distinct()
+        if (todo.isEmpty()) return@withContext
+        var batchWorked = false
         todo.chunked(100).forEach { chunk ->
             try {
                 val body = JSONArray(chunk).toString()
@@ -621,10 +665,33 @@ class MainActivity : Activity() {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val q = o.optString("query")
-                    if (q.isNotBlank()) geoCache[q] = o.optString("countryCode")
+                    val cc = o.optString("countryCode")
+                    if (q.isNotBlank() && cc.length == 2) geoCache[q] = cc
                 }
+                batchWorked = true
             } catch (_: Exception) {}
         }
+        if (batchWorked) return@withContext
+        // 兜底：HTTPS 逐个查，限并发 6、最多 80 个，避免被限流
+        val missing = todo.filter { !geoCache.containsKey(it) }.take(80)
+        if (missing.isEmpty()) return@withContext
+        val sem = Semaphore(6)
+        coroutineScope {
+            missing.map { ip -> async { sem.withPermit { lookupOne(ip) } } }.awaitAll()
+        }
+    }
+
+    private fun lookupOne(ip: String) {
+        try {
+            val c = URL("https://ipwho.is/$ip").openConnection() as HttpURLConnection
+            c.connectTimeout = 5000
+            c.readTimeout = 5000
+            val txt = c.inputStream.bufferedReader().use { it.readText() }
+            c.disconnect()
+            val o = JSONObject(txt)
+            val cc = o.optString("country_code")
+            if (o.optBoolean("success", false) && cc.length == 2) geoCache[ip] = cc
+        } catch (_: Exception) {}
     }
 
     /** 国家代码 → 国旗 emoji；查不到就显示白旗，不编造 */
@@ -636,24 +703,39 @@ class MainActivity : Activity() {
         return String(Character.toChars(a)) + String(Character.toChars(b))
     }
 
-    /** 节点清单：地址、端口、协议、延迟/下行，带国旗 */
+    /** 节点清单：地址、端口、协议、真实延迟/下行，带国旗 */
     private fun showNodeList() {
         val passed = lastPassed
-        val list = if (passed.isNotEmpty()) passed else lastCand
-        if (list.isEmpty()) {
-            Toast.makeText(this, "还没有节点，先跑一次抓取", Toast.LENGTH_SHORT).show(); return
+        val realAll = lastRealAll
+        val raw: List<Node>
+        val mode: String
+        when {
+            passed.isNotEmpty() -> { raw = passed; mode = "合格" }
+            realAll.isNotEmpty() -> { raw = realAll; mode = "真实可通" }
+            else -> {
+                Toast.makeText(
+                    this,
+                    "这一轮没有任何节点真的连通（TCP 通 ≠ 能用），先跑一次测速再看看",
+                    Toast.LENGTH_LONG
+                ).show(); return
+            }
         }
-        val okMode = passed.isNotEmpty()
+        // 同一 host:port 只留一条（订阅里重复收录的太多了）
+        val seen = LinkedHashSet<String>()
+        val list = raw.filter { seen.add("${it.host}:${it.port}") }
+        val dup = raw.size - list.size
         val tv = TextView(this).apply {
             textSize = 12f; setTextColor(Color.parseColor("#222222")); setTextIsSelectable(true)
             setPadding(dp(14), dp(10), dp(14), dp(10)); text = "正在解析归属地…"
         }
         val sv = ScrollView(this).apply { addView(tv) }
+        val title = if (mode == "合格")
+            "合格 ${list.size} 个" + (if (dup > 0) "（已合并 $dup 个重复）" else "")
+        else
+            "真实可通 ${list.size} 个（阈值 ≤${realThreshold}ms）" +
+                    (if (dup > 0) "，已合并 $dup 个重复" else "")
         val dlg = AlertDialog.Builder(this)
-            .setTitle(
-                if (okMode) "可连接节点 ${list.size} 个（真实链路合格）"
-                else "可连接节点 ${list.size} 个（仅 TCP 可通）"
-            )
+            .setTitle(title)
             .setView(sv)
             .setPositiveButton("复制清单") { _, _ -> }
             .setNegativeButton("关闭", null)
@@ -673,12 +755,19 @@ class MainActivity : Activity() {
                 val cc = geoCache[ip]?.uppercase().orEmpty()
                 sb.append("%2d. %s %s  %s:%d  %s".format(
                     i + 1, flag(ip), if (cc.isBlank()) "??" else cc, n.host, n.port, n.protocol))
-                if (n.realMs in 1 until Int.MAX_VALUE) sb.append("  ${n.realMs}ms")
-                if (n.mbps > 0) sb.append("  ${"%.1f".format(n.mbps)}Mbps")
-                else if (n.tcpMs >= 0) sb.append("  TCP ${n.tcpMs}ms")
+                // 这里的 realMs 一定是隧道真的跑通后的延迟，不是 CONNECT 探测值
+                sb.append("  ${n.realMs}ms")
+                if (n.mbps > 0) sb.append("  ${"%.1f".format(n.mbps)}Mbps") else sb.append("  未测速")
+                if (mode != "合格" && n.realMs > realThreshold) sb.append("  ⚠超阈值")
                 sb.append("\n")
             }
-            if (!okMode) sb.append("\n（这批只过了 TCP 初筛，还没过硬测；「快速诊断」可以看它们为什么没通过）")
+            sb.append(
+                if (mode == "合格") "\n（合格 = 真实延迟与下行都达标）"
+                else "\n（这些节点真的能转发流量；标「⚠超阈值」的只是慢，调高「真实延迟 ≤」再跑即可导出）"
+            )
+            if (list.count { geoCache[if (it.ip.isBlank()) it.host else it.ip] == null } > list.size / 2) {
+                sb.append("\n（多数节点归属地查不到：域名节点解析失败，或查询接口被限流）")
+            }
             tv.text = sb.toString()
         }
     }
