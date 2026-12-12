@@ -4,12 +4,17 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
@@ -29,6 +34,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -67,6 +76,55 @@ class MainActivity : Activity() {
     private fun label(t: String) = TextView(this).apply {
         text = t; textSize = 12f; setTextColor(Color.DKGRAY)
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    }
+
+    /** 步进用的方形小按钮（−／＋） */
+    private fun smallBtn(t: String, f: () -> Unit) = Button(this).apply {
+        text = t; textSize = 17f; isAllCaps = false; setPadding(0, 0, 0, 0)
+        layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+        setOnClickListener { f() }
+    }
+
+    /**
+     * 一行阈值：标签 + [−] [输入框] [＋] 单位。
+     * 手输与步进共用同一个输入框；步进按 step 的小数位格式化，避免 0.30000000000000004 这种脏值。
+     */
+    private fun stepperRow(
+        title: String, field: EditText, unit: String,
+        step: Double, min: Double, max: Double,
+    ): LinearLayout {
+        field.layoutParams = LinearLayout.LayoutParams(dp(78), ViewGroup.LayoutParams.WRAP_CONTENT)
+        field.textSize = 15f
+        field.gravity = Gravity.CENTER
+        field.inputType = if (step >= 1.0)
+            InputType.TYPE_CLASS_NUMBER else
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+
+        fun bump(dir: Int) {
+            val cur = field.text.toString().toDoubleOrNull() ?: 0.0
+            val v = (cur + dir * step).coerceIn(min, max)
+            val txt = if (step >= 1.0) v.toInt().toString() else String.format(Locale.US, "%.1f", v)
+            field.setText(txt)
+            field.setSelection(txt.length)
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
+            addView(TextView(this@MainActivity).apply {
+                text = title; textSize = 13f; setTextColor(Color.DKGRAY)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(smallBtn("−") { bump(-1) })
+            addView(field)
+            addView(smallBtn("＋") { bump(1) })
+            addView(TextView(this@MainActivity).apply {
+                text = unit; textSize = 12f; setTextColor(Color.GRAY)
+                setPadding(dp(8), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
+            })
+        }
     }
 
     private fun miniBtn(t: String, f: () -> Unit, w: Int = 54) = Button(this).apply {
@@ -125,11 +183,6 @@ class MainActivity : Activity() {
         })
         root.addView(space(10))
 
-        val labels = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        labels.addView(label("TCP≤ms")); labels.addView(label("真实延迟≤ms"))
-        labels.addView(label("下行≥Mbps")); labels.addView(label("节点数"))
-        root.addView(labels)
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         // 一次性迁移：旧版默认阈值(200/200/5)对免费节点过严，放宽到 400/600/2。
         // 仅在仍是旧默认值时迁移，保留用户自定义过的阈值。
         if (!prefs.getBoolean("th_v2", false)) {
@@ -143,8 +196,11 @@ class MainActivity : Activity() {
         etReal = numField("600", prefs.getString("real", "600")!!)
         etMbps = numField("2", prefs.getString("mbps", "2")!!)
         etCount = numField("50", prefs.getString("count", "50")!!)
-        listOf(etTcp, etReal, etMbps, etCount).forEach { row.addView(it) }
-        root.addView(row)
+        // 每个阈值一行：可手输，也可按 −／＋ 步进。延迟类 10ms 一档，下行 0.1Mbps 一档。
+        root.addView(stepperRow("TCP 初筛 ≤", etTcp, "ms", 10.0, 0.0, 5000.0))
+        root.addView(stepperRow("真实延迟 ≤", etReal, "ms", 10.0, 0.0, 20000.0))
+        root.addView(stepperRow("下行 ≥", etMbps, "Mbps", 0.1, 0.0, 1000.0))
+        root.addView(stepperRow("目标节点数", etCount, "个", 1.0, 1.0, 500.0))
         root.addView(space(12))
 
         val srcHeader = LinearLayout(this).apply {
@@ -205,6 +261,7 @@ class MainActivity : Activity() {
         // 日志操作：日志经常长过一屏，做成可复制 / 可全屏看 / 可清空
         val logBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         logBtns.addView(b("复制日志") { copy(fullLog(), "已复制完整日志，可直接粘贴发出") })
+        logBtns.addView(b("存为txt") { exportLogTxt() })
         logBtns.addView(b("全屏日志") { showLogDialog() })
         logBtns.addView(b("清空日志") { tvLog.text = ""; tvResult.text = "" })
         root.addView(logBtns)
@@ -405,6 +462,68 @@ class MainActivity : Activity() {
             .setPositiveButton("复制全部") { _, _ -> copy(text, "已复制完整日志") }
             .setNegativeButton("关闭", null)
             .show()
+    }
+
+    /**
+     * 把结果区 + 日志区导出成 txt：
+     * Android 10+ 走 MediaStore 落到「下载/NodeHunter/」，文件管理器里直接能看到；
+     * 更低版本写到 App 专属外部目录（无需存储权限）。
+     */
+    private fun exportLogTxt() {
+        val text = fullLog()
+        if (text.isBlank()) { Toast.makeText(this, "还没有日志，先跑一次测试", Toast.LENGTH_SHORT).show(); return }
+        val now = Date()
+        val name = "NodeHunter-log-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now) + ".txt"
+        val head = buildString {
+            append("节点猎手 · 运行日志\n")
+            append("生成时间：").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now)).append("\n")
+            append("阈值：TCP≤").append(etTcp.text).append("ms  真实延迟≤").append(etReal.text)
+                .append("ms  下行≥").append(etMbps.text).append("Mbps  目标 ").append(etCount.text).append(" 个\n")
+            append("机型：").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
+                .append(" / Android ").append(Build.VERSION.RELEASE).append("\n")
+            append("----------------------------------------------\n")
+        }
+        val body = head + text + "\n"
+        try {
+            var uri: Uri? = null
+            val shown: String
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NodeHunter")
+                }
+                uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("系统未返回文件位置")
+                contentResolver.openOutputStream(uri)?.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    ?: throw IllegalStateException("无法写入文件")
+                shown = "下载/NodeHunter/$name"
+            } else {
+                val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "NodeHunter")
+                dir.mkdirs()
+                val f = File(dir, name)
+                f.writeText(body)
+                shown = f.absolutePath
+            }
+            val builder = AlertDialog.Builder(this)
+                .setTitle("日志已存为 txt")
+                .setMessage("位置：\n$shown\n\n大小：${body.toByteArray().size / 1024} KB")
+                .setPositiveButton("关闭", null)
+                .setNeutralButton("复制路径") { _, _ -> copy(shown, "路径已复制") }
+            if (uri != null) {
+                val u = uri
+                builder.setNegativeButton("分享文件") { _, _ ->
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, u)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }, "分享日志文件"))
+                }
+            }
+            builder.show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "保存失败：" + (e.message ?: e.toString()), Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun shareText(text: String, title: String) {
