@@ -127,9 +127,18 @@ class MainActivity : Activity() {
         labels.addView(label("下行≥Mbps")); labels.addView(label("节点数"))
         root.addView(labels)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        etTcp = numField("200", prefs.getString("tcp", "200")!!)
-        etReal = numField("200", prefs.getString("real", "200")!!)
-        etMbps = numField("5", prefs.getString("mbps", "5")!!)
+        // 一次性迁移：旧版默认阈值(200/200/5)对免费节点过严，放宽到 400/600/2。
+        // 仅在仍是旧默认值时迁移，保留用户自定义过的阈值。
+        if (!prefs.getBoolean("th_v2", false)) {
+            val e = prefs.edit()
+            if (prefs.getString("tcp", null) == "200") e.putString("tcp", "400")
+            if (prefs.getString("real", null) == "200") e.putString("real", "600")
+            if (prefs.getString("mbps", null) == "5") e.putString("mbps", "2")
+            e.putBoolean("th_v2", true).apply()
+        }
+        etTcp = numField("400", prefs.getString("tcp", "400")!!)
+        etReal = numField("600", prefs.getString("real", "600")!!)
+        etMbps = numField("2", prefs.getString("mbps", "2")!!)
         etCount = numField("50", prefs.getString("count", "50")!!)
         listOf(etTcp, etReal, etMbps, etCount).forEach { row.addView(it) }
         root.addView(row)
@@ -272,7 +281,8 @@ class MainActivity : Activity() {
                 onPass = { n ->
                     found.add(n)
                     log("✔ ${n.protocol} ${n.host}:${n.port}  ${n.realMs}ms  ${"%.1f".format(n.mbps)}Mbps")
-                })
+                },
+                onDiag = { log(it) })
             finish(res)
         } catch (e: kotlinx.coroutines.CancellationException) {
             // 用户点停止：保留已测到的合格节点
