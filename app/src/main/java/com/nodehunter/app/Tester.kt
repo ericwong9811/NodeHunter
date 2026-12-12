@@ -30,7 +30,7 @@ class Config(
     val maxRealMs: Int = 600,
     val minMbps: Double = 2.0,
     val target: Int = 50,
-    val maxCandidates: Int = 600,   // TCP 通过后最多拿多少个进入真实测试
+    val maxCandidates: Int = 0,     // 0 = 自动：至少 600，且随目标数放大（target×20）
     val workers: Int = 3,           // 同时运行的 Xray 进程数（并发太高会互相抢端口/抢 CPU）
     val startupTimeoutMs: Int = 8000, // Xray 冷启动等待上限
 )
@@ -43,6 +43,18 @@ object Tester {
         "https://dns.alidns.com/dns-query",
         "https://doh.pub/dns-query",
     )
+
+    /** 从 Xray 输出里挑出真正的错误行；版本横幅等正常输出不算错误。 */
+    private fun pickError(raw: String): String {
+        val keys = listOf(
+            "error", "failed", "refused", "invalid", "rejected", "unsupported",
+            "no such host", "timeout", "panic", "bind", "already in use", "cannot",
+        )
+        val hit = raw.lineSequence().map { it.trim() }
+            .filter { l -> l.isNotEmpty() && keys.any { l.contains(it, ignoreCase = true) } }
+            .distinct()
+        return hit.joinToString(" | ").take(300)
+    }
 
     private fun isIp(s: String): Boolean =
         s.matches(Regex("""\d+\.\d+\.\d+\.\d+""")) || s.contains(':')
@@ -181,7 +193,7 @@ object Tester {
         try { if (!proc.waitFor(1, TimeUnit.SECONDS)) proc.destroyForcibly() } catch (_: Exception) {}
     }
 
-    /** 核心自检：用最简单的 socks+freedom 配置启动一次 Xray，确认内核能被执行并监听端口。 */
+    /** 核心自检：用最简单的 http+freedom 配置启动一次 Xray，确认内核能被执行并监听端口。 */
     private fun selfCheck(ctx: Context, xray: File, timeoutMs: Int): Pair<Boolean, String> {
         val port = freePort()
         val cf = File(ctx.cacheDir, "selftest_$port.json")
@@ -190,8 +202,8 @@ object Tester {
             .put("log", JSONObject().put("loglevel", "warning"))
             .put("inbounds", JSONArray().put(JSONObject()
                 .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
-                .put("protocol", "socks")
-                .put("settings", JSONObject().put("auth", "noauth").put("udp", false))))
+                .put("protocol", "http")
+                .put("settings", JSONObject())))
             .put("outbounds", JSONArray().put(JSONObject().put("tag", "direct").put("protocol", "freedom")))
             .toString())
         return try {
@@ -202,7 +214,7 @@ object Tester {
             drain(p, out)
             val ok = waitPort(port, timeoutMs, p)
             stop(p)
-            val msg = synchronized(out) { out.toString() }.trim().take(500)
+            val msg = pickError(synchronized(out) { out.toString() }).ifBlank { "Xray 未监听端口" }
             ok to msg
         } catch (e: Exception) {
             false to (e.message ?: e.toString())
@@ -224,7 +236,11 @@ object Tester {
         if (!coreOk) onDiag("核心自检失败：${coreMsg.ifBlank { "Xray 未监听端口" }}")
         else onDiag("核心自检通过")
 
-        val list = candidates.take(cfg.maxCandidates)
+        // 测速范围：默认至少 600，目标越多放得越宽（按 TCP 延迟排序，测到目标数就停）
+        val limit = if (cfg.maxCandidates > 0) cfg.maxCandidates
+        else maxOf(600, cfg.target * 20).coerceAtMost(candidates.size)
+        val list = candidates.take(limit)
+        onDiag("测速范围：从 ${candidates.size} 个初筛节点中取延迟最低的前 ${list.size} 个（凑满目标即停）")
         val sem = Semaphore(cfg.workers)
         val tested = AtomicInteger(0)
         val passed = ArrayList<Node>()
@@ -233,8 +249,7 @@ object Tester {
         val errReported = AtomicBoolean(false)
 
         fun reportError(s: String) {
-            val m = s.lineSequence().map { it.trim() }.filter { it.isNotBlank() }
-                .joinToString(" ").take(300)
+            val m = pickError(s)
             if (m.isNotBlank() && errReported.compareAndSet(false, true)) onDiag("核心报错：$m")
         }
         fun fail(why: String) {
@@ -280,10 +295,13 @@ object Tester {
             .put("log", JSONObject().put("loglevel", "warning"))
             .put("dns", JSONObject()
                 .put("servers", JSONArray(DOH_SERVERS)))
+            // 用 http inbound 而非 socks：Java 的 HttpURLConnection 走 SOCKS 时会先本地
+            // 解析目标域名（国内被污染 → 代理去连错误 IP，全部"链路不通"）；
+            // 走 HTTP 代理则把域名交给 CONNECT，由 Xray 自己的 DoH 解析，绕开污染。
             .put("inbounds", JSONArray().put(JSONObject()
                 .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
-                .put("protocol", "socks")
-                .put("settings", JSONObject().put("auth", "noauth").put("udp", false))))
+                .put("protocol", "http")
+                .put("settings", JSONObject())))
             .put("outbounds", JSONArray().put(outbound))
         val cf = File(ctx.cacheDir, "xray_$port.json")
         cf.writeText(conf.toString())
@@ -306,7 +324,7 @@ object Tester {
                 reportError(msg.ifBlank { "Xray 进程提前退出，退出码 $code" })
                 return "Xray 启动失败"
             }
-            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
 
             // 真实延迟：经代理请求 generate_204，尝试所有 URL 取最小值
             var best = Int.MAX_VALUE
