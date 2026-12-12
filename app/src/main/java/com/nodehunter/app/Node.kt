@@ -37,7 +37,7 @@ class Node(
     }
 
     /** 不支持的传输方式返回 null */
-    fun buildOutbound(): JSONObject? {
+    fun buildOutbound(allowInsecure: Boolean = true): JSONObject? {
         val o = JSONObject().put("tag", "proxy")
         val settings = JSONObject()
         when (protocol) {
@@ -137,7 +137,9 @@ class Node(
                 params["alpn"]?.takeIf { it.isNotBlank() }?.let {
                     t.put("alpn", JSONArray(it.split(",")))
                 }
-                // 不开启 allowInsecure：证书无效的节点有被中间人的风险，直接淘汰
+                // 免费节点多为自签/域名与证书不匹配，严格校验会全部握手失败。
+                // 测速场景下放宽（用户仅用于连通性/速度筛选，不承载敏感数据）。
+                if (allowInsecure) t.put("allowInsecure", true)
                 st.put("tlsSettings", t)
             }
             "reality" -> {
@@ -167,7 +169,9 @@ class Node(
             return String(Base64.decode(t, Base64.DEFAULT), Charsets.UTF_8)
         }
 
-        private fun dec(s: String) = try { URLDecoder.decode(s, "UTF-8") } catch (_: Exception) { s }
+        // URLDecoder 会把 '+' 解成空格，破坏 base64(pbk/sid) 及含 '+' 的 path/密码。
+        // 先把字面 '+' 转义为 %2B，解码后仍是 '+'，而 %20 照常解为空格。
+        private fun dec(s: String) = try { URLDecoder.decode(s.replace("+", "%2B"), "UTF-8") } catch (_: Exception) { s }
 
         private fun query(q: String?): Map<String, String> {
             if (q.isNullOrBlank()) return emptyMap()
