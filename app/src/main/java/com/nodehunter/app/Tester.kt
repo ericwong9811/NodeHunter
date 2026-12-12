@@ -20,12 +20,13 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 class Config(
-    val maxTcpMs: Int = 200,
-    val maxRealMs: Int = 200,
-    val minMbps: Double = 5.0,
+    val maxTcpMs: Int = 400,
+    val maxRealMs: Int = 600,
+    val minMbps: Double = 2.0,
     val target: Int = 50,
     val maxCandidates: Int = 600,   // TCP 通过后最多拿多少个进入真实测试
     val workers: Int = 6,           // 同时运行的 Xray 进程数
@@ -33,7 +34,57 @@ class Config(
 
 object Tester {
 
+    // 用 DoH 解析节点域名，绕开本地 DNS 污染（Hiddify 也是类似思路）。
+    // 写进 Xray 配置的 dns 段，出站 address 保持原域名，由 Xray 用 DoH 解析。
+    private val DOH_SERVERS = arrayOf(
+        "https://dns.alidns.com/dns-query",
+        "https://doh.pub/dns-query",
+    )
+
+    private fun isIp(s: String): Boolean =
+        s.matches(Regex("""\d+\.\d+\.\d+\.\d+""")) || s.contains(':')
+
+    private fun isPrivateIp(s: String): Boolean =
+        s.startsWith("127.") || s.startsWith("0.") || s.startsWith("10.") ||
+            s.startsWith("192.168.") || s.startsWith("169.254.") ||
+            (s.startsWith("172.") && s.substringAfter('.').substringBefore('.').toIntOrNull()?.let { it in 16..31 } == true)
+
+    // DoH 解析缓存：节点域名通常重复出现，避免每条都发一次 HTTPS
+    private val dnsCache = ConcurrentHashMap<String, String>()
+
+    /**
+     * 解析节点服务器域名。优先用 DoH 绕过本地 DNS 污染（Hiddify 默认就是这么做的），
+     * 全部失败才回退系统 DNS。返回 null 表示实在解析不出来。
+     */
+    private fun resolve(host: String): String? {
+        if (isIp(host)) return host
+        dnsCache[host]?.let { return it }
+        for (tpl in DOH_SERVERS) {
+            try {
+                val c = URL("$tpl?name=$host&type=A").openConnection() as HttpURLConnection
+                c.connectTimeout = 3000; c.readTimeout = 3000
+                c.setRequestProperty("Accept", "application/dns-json")
+                val txt = c.inputStream.bufferedReader().use { it.readText() }
+                c.disconnect()
+                val answers = JSONObject(txt).optJSONArray("Answer") ?: continue
+                for (i in 0 until answers.length()) {
+                    val data = answers.getJSONObject(i).optString("data", "")
+                    if (data.matches(Regex("""\d+\.\d+\.\d+\.\d+""")) && !isPrivateIp(data)) {
+                        dnsCache[host] = data
+                        return data
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        // 回退系统 DNS（仍可能被污染，但对于没被污染的域名够用）
+        return try {
+            val ip = InetAddress.getByName(host).hostAddress
+            if (ip.isNullOrBlank() || isPrivateIp(ip)) null else { dnsCache[host] = ip; ip }
+        } catch (_: Exception) { null }
+    }
+
     // ───────── 阶段 1：解析 IP + TCP 连接延迟 ─────────
+    // tcpMs 编码：>=0 延迟毫秒；-1 明确连不上（剔除）；-2 域名解析异常/污染（保留，交给 Xray DoH 救回）
     suspend fun tcpStage(nodes: List<Node>, cfg: Config, onProgress: (Int, Int) -> Unit): List<Node> =
         withContext(Dispatchers.IO) {
             val sem = Semaphore(200)
@@ -43,38 +94,47 @@ object Tester {
                     async {
                         sem.withPermit {
                             try {
-                                // 本地解析域名 → IP，Xray 直接用 IP 连接
-                                val addr = InetAddress.getByName(n.host)
-                                n.ip = addr.hostAddress ?: n.host
-                                var best = Int.MAX_VALUE
-                                repeat(2) {
-                                    val t = tcpPing(addr, n.port, 1500)
-                                    if (t in 0 until best) best = t
+                                val ip = resolve(n.host)
+                                if (ip == null) {
+                                    // 解析不出来不代表不可用：Xray 阶段会用域名再试
+                                    n.tcpMs = -2
+                                } else {
+                                    // n.host 保留原域名做 SNI，n.ip 用解析出的真实 IP 建连
+                                    n.ip = ip
+                                    var best = Int.MAX_VALUE
+                                    repeat(2) {
+                                        val t = tcpPing(ip, n.port, 2000)
+                                        if (t in 0 until best) best = t
+                                    }
+                                    n.tcpMs = if (best != Int.MAX_VALUE) best else -1
                                 }
-                                if (best != Int.MAX_VALUE) n.tcpMs = best
-                            } catch (_: Exception) {}
+                            } catch (_: Exception) {
+                                n.tcpMs = -2
+                            }
                             onProgress(done.incrementAndGet(), nodes.size)
                             n
                         }
                     }
                 }.awaitAll()
             }
-            res.filter { it.tcpMs in 0..cfg.maxTcpMs }.sortedBy { it.tcpMs }
+            // 保留：TCP 达标的 + 解析异常待定的；剔除：明确连不上的
+            res.filter { it.tcpMs == -2 || it.tcpMs in 0..cfg.maxTcpMs }
+                .sortedBy { if (it.tcpMs < 0) Int.MAX_VALUE else it.tcpMs }
         }
 
-    fun tcpPing(addr: InetAddress, port: Int, timeout: Int): Int {
+    fun tcpPing(host: String, port: Int, timeout: Int): Int {
         val s = Socket()
         return try {
             val t0 = System.nanoTime()
-            s.connect(InetSocketAddress(addr, port), timeout)
+            s.connect(InetSocketAddress(host, port), timeout)
             ((System.nanoTime() - t0) / 1_000_000).toInt()
         } catch (_: Exception) { -1 } finally { try { s.close() } catch (_: Exception) {} }
     }
 
     // ───────── 阶段 2：Xray 真实链路 延迟 + 下行速度 ─────────
     private val LATENCY_URLS = listOf(
-        "https://www.gstatic.com/generate_204",
         "https://cp.cloudflare.com/generate_204",
+        "https://www.gstatic.com/generate_204",
     )
     private val SPEED_URLS = listOf(
         "https://speed.cloudflare.com/__down?bytes=30000000",
@@ -88,6 +148,7 @@ object Tester {
         ctx: Context, candidates: List<Node>, cfg: Config,
         onProgress: (tested: Int, total: Int, passed: Int) -> Unit,
         onPass: (Node) -> Unit,
+        onDiag: (String) -> Unit = {},
     ): List<Node> = withContext(Dispatchers.IO) {
         val xray = xrayFile(ctx)
         require(xray.exists()) { "未找到内置代理核心 libxray.so，请使用 GitHub Actions 编译出的 APK" }
@@ -97,7 +158,12 @@ object Tester {
         val sem = Semaphore(cfg.workers)
         val tested = AtomicInteger(0)
         val passed = ArrayList<Node>()
+        val reasons = HashMap<String, Int>()
         val lock = Any()
+
+        fun fail(why: String) {
+            synchronized(lock) { reasons[why] = (reasons[why] ?: 0) + 1 }
+        }
 
         coroutineScope {
             list.map { n ->
@@ -106,26 +172,37 @@ object Tester {
                         ensureActive()
                         val full = synchronized(lock) { passed.size >= cfg.target }
                         if (!full) try {
-                            testOne(ctx, xray, n, cfg)
-                            if (n.realMs in 1..cfg.maxRealMs && n.mbps >= cfg.minMbps) {
+                            val err = testOne(ctx, xray, n, cfg)
+                            if (err == null && n.realMs in 1..cfg.maxRealMs && n.mbps >= cfg.minMbps) {
                                 synchronized(lock) { if (passed.size < cfg.target) { passed.add(n); onPass(n) } }
-                            }
-                        } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+                            } else if (err != null) fail(err)
+                            else fail("未达标(${n.realMs}ms/${"%.1f".format(n.mbps)}Mbps)")
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) { fail("异常") }
                         onProgress(tested.incrementAndGet(), list.size, synchronized(lock) { passed.size })
                     }
                 }
             }.awaitAll()
+        }
+        // 诊断汇总：让用户/开发者看到节点到底卡在哪一步
+        synchronized(lock) {
+            if (reasons.isNotEmpty()) {
+                onDiag("失败原因：" + reasons.entries.sortedByDescending { it.value }
+                    .joinToString("、") { "${it.key}×${it.value}" })
+            }
         }
         synchronized(lock) { passed.sortedByDescending { it.mbps } }
     }
 
     private fun freePort(): Int = ServerSocket(0).use { it.localPort }
 
-    private fun testOne(ctx: Context, xray: File, n: Node, cfg: Config) {
-        val outbound = n.buildOutbound() ?: return
+    /** 返回 null 表示测试成功（结果写入 n）；否则返回失败原因。 */
+    private fun testOne(ctx: Context, xray: File, n: Node, cfg: Config): String? {
+        val outbound = n.buildOutbound(allowInsecure = true) ?: return "不支持的协议/传输"
         val port = freePort()
         val conf = JSONObject()
             .put("log", JSONObject().put("loglevel", "none"))
+            .put("dns", JSONObject()
+                .put("servers", JSONArray(DOH_SERVERS)))
             .put("inbounds", JSONArray().put(JSONObject()
                 .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
                 .put("protocol", "socks")
@@ -142,25 +219,26 @@ object Tester {
         Thread { try { val b = ByteArray(4096); while (proc.inputStream.read(b) >= 0) { } } catch (_: Exception) {} }
             .apply { isDaemon = true }.start()
         try {
-            if (!waitPort(port, 3000, proc)) return
+            if (!waitPort(port, 3000, proc)) return "Xray 启动失败"
             val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
 
-            // 真实延迟：经代理请求 generate_204，最多 3 次取最小值（首次含冷启动握手）
+            // 真实延迟：经代理请求 generate_204，尝试所有 URL 取最小值（不再因 2 次失败就放弃）
             var best = Int.MAX_VALUE
-            var fails = 0
-            for (i in 0 until 3) {
-                val t = httpLatency(LATENCY_URLS[i % LATENCY_URLS.size], proxy)
-                if (t > 0) best = minOf(best, t) else if (++fails >= 2) return
+            for (i in LATENCY_URLS.indices) {
+                val t = httpLatency(LATENCY_URLS[i], proxy)
+                if (t > 0) best = minOf(best, t)
             }
-            if (best == Int.MAX_VALUE) return
+            if (best == Int.MAX_VALUE) return "链路不通"
             n.realMs = best
-            if (best > cfg.maxRealMs) return        // 延迟不达标，省掉测速
+            if (best > cfg.maxRealMs) return "延迟超标"
 
             // 下行速度
             for (su in SPEED_URLS) {
                 val mb = httpSpeed(su, proxy)
                 if (mb > 0) { n.mbps = mb; break }
             }
+            if (n.mbps <= 0) return "测速失败"
+            return null
         } finally {
             proc.destroy()
             try { if (!proc.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly() } catch (_: Exception) {}
