@@ -21,6 +21,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class Config(
@@ -29,7 +31,8 @@ class Config(
     val minMbps: Double = 2.0,
     val target: Int = 50,
     val maxCandidates: Int = 600,   // TCP 通过后最多拿多少个进入真实测试
-    val workers: Int = 6,           // 同时运行的 Xray 进程数
+    val workers: Int = 3,           // 同时运行的 Xray 进程数（并发太高会互相抢端口/抢 CPU）
+    val startupTimeoutMs: Int = 8000, // Xray 冷启动等待上限
 )
 
 object Tester {
@@ -135,14 +138,76 @@ object Tester {
     private val LATENCY_URLS = listOf(
         "https://cp.cloudflare.com/generate_204",
         "https://www.gstatic.com/generate_204",
+        "http://cp.cloudflare.com/generate_204",
     )
     private val SPEED_URLS = listOf(
         "https://speed.cloudflare.com/__down?bytes=30000000",
         "https://cachefly.cachefly.net/10mb.test",
+        "http://speed.cloudflare.com/__down?bytes=10000000",
     )
 
     /** 找到 Xray 可执行文件（打包为 libxray.so） */
     fun xrayFile(ctx: Context): File = File(ctx.applicationInfo.nativeLibraryDir, "libxray.so")
+
+    /**
+     * 端口分配：绝不用 ServerSocket(0) 取临时端口再交给 Xray 绑定。
+     * 之前 6 个 worker 并发时，操作系统会立刻复用刚关闭的临时端口，
+     * 两个 Xray 抢同一个端口 → 报 address already in use 退出 → 大量"Xray 启动失败"。
+     * 改用单调递增的高位端口，一次测速内每个节点端口都不同。
+     */
+    private val portSeq = AtomicInteger(0)
+    private fun freePort(): Int {
+        for (i in 0 until 200) {
+            val p = 31000 + (portSeq.getAndIncrement() % 20000)
+            try { ServerSocket(p).use { return p } } catch (_: Exception) {}
+        }
+        return 31000 + (portSeq.getAndIncrement() % 20000)
+    }
+
+    /** 读掉 Xray 输出（警告/错误），避免管道写满阻塞，同时留下排障线索。 */
+    private fun drain(proc: Process, sink: StringBuilder) = Thread {
+        try {
+            val b = ByteArray(2048)
+            while (proc.inputStream.read(b) >= 0) {
+                synchronized(sink) {
+                    if (sink.length < 8192) sink.append(String(b, Charsets.UTF_8))
+                }
+            }
+        } catch (_: Exception) {}
+    }.apply { isDaemon = true }.also { it.start() }
+
+    private fun stop(proc: Process) {
+        proc.destroy()
+        try { if (!proc.waitFor(1, TimeUnit.SECONDS)) proc.destroyForcibly() } catch (_: Exception) {}
+    }
+
+    /** 核心自检：用最简单的 socks+freedom 配置启动一次 Xray，确认内核能被执行并监听端口。 */
+    private fun selfCheck(ctx: Context, xray: File, timeoutMs: Int): Pair<Boolean, String> {
+        val port = freePort()
+        val cf = File(ctx.cacheDir, "selftest_$port.json")
+        val out = StringBuilder()
+        cf.writeText(JSONObject()
+            .put("log", JSONObject().put("loglevel", "warning"))
+            .put("inbounds", JSONArray().put(JSONObject()
+                .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
+                .put("protocol", "socks")
+                .put("settings", JSONObject().put("auth", "noauth").put("udp", false))))
+            .put("outbounds", JSONArray().put(JSONObject().put("tag", "direct").put("protocol", "freedom")))
+            .toString())
+        return try {
+            val pb = ProcessBuilder(xray.absolutePath, "run", "-c", cf.absolutePath)
+                .redirectErrorStream(true)
+            pb.environment()["XRAY_LOCATION_ASSET"] = ctx.filesDir.absolutePath
+            val p = pb.start()
+            drain(p, out)
+            val ok = waitPort(port, timeoutMs, p)
+            stop(p)
+            val msg = synchronized(out) { out.toString() }.trim().take(500)
+            ok to msg
+        } catch (e: Exception) {
+            false to (e.message ?: e.toString())
+        } finally { cf.delete() }
+    }
 
     suspend fun realStage(
         ctx: Context, candidates: List<Node>, cfg: Config,
@@ -154,13 +219,24 @@ object Tester {
         require(xray.exists()) { "未找到内置代理核心 libxray.so，请使用 GitHub Actions 编译出的 APK" }
         xray.setExecutable(true)
 
+        // 先自检，能立刻区分"内核根本跑不起来"与"节点配置被拒"
+        val (coreOk, coreMsg) = selfCheck(ctx, xray, cfg.startupTimeoutMs)
+        if (!coreOk) onDiag("核心自检失败：${coreMsg.ifBlank { "Xray 未监听端口" }}")
+        else onDiag("核心自检通过")
+
         val list = candidates.take(cfg.maxCandidates)
         val sem = Semaphore(cfg.workers)
         val tested = AtomicInteger(0)
         val passed = ArrayList<Node>()
         val reasons = HashMap<String, Int>()
         val lock = Any()
+        val errReported = AtomicBoolean(false)
 
+        fun reportError(s: String) {
+            val m = s.lineSequence().map { it.trim() }.filter { it.isNotBlank() }
+                .joinToString(" ").take(300)
+            if (m.isNotBlank() && errReported.compareAndSet(false, true)) onDiag("核心报错：$m")
+        }
         fun fail(why: String) {
             synchronized(lock) { reasons[why] = (reasons[why] ?: 0) + 1 }
         }
@@ -172,7 +248,7 @@ object Tester {
                         ensureActive()
                         val full = synchronized(lock) { passed.size >= cfg.target }
                         if (!full) try {
-                            val err = testOne(ctx, xray, n, cfg)
+                            val err = testOne(ctx, xray, n, cfg) { reportError(it) }
                             if (err == null && n.realMs in 1..cfg.maxRealMs && n.mbps >= cfg.minMbps) {
                                 synchronized(lock) { if (passed.size < cfg.target) { passed.add(n); onPass(n) } }
                             } else if (err != null) fail(err)
@@ -193,14 +269,15 @@ object Tester {
         synchronized(lock) { passed.sortedByDescending { it.mbps } }
     }
 
-    private fun freePort(): Int = ServerSocket(0).use { it.localPort }
-
     /** 返回 null 表示测试成功（结果写入 n）；否则返回失败原因。 */
-    private fun testOne(ctx: Context, xray: File, n: Node, cfg: Config): String? {
+    private fun testOne(
+        ctx: Context, xray: File, n: Node, cfg: Config,
+        reportError: (String) -> Unit,
+    ): String? {
         val outbound = n.buildOutbound(allowInsecure = true) ?: return "不支持的协议/传输"
         val port = freePort()
         val conf = JSONObject()
-            .put("log", JSONObject().put("loglevel", "none"))
+            .put("log", JSONObject().put("loglevel", "warning"))
             .put("dns", JSONObject()
                 .put("servers", JSONArray(DOH_SERVERS)))
             .put("inbounds", JSONArray().put(JSONObject()
@@ -211,21 +288,30 @@ object Tester {
         val cf = File(ctx.cacheDir, "xray_$port.json")
         cf.writeText(conf.toString())
 
+        val out = StringBuilder()
         val pb = ProcessBuilder(xray.absolutePath, "run", "-c", cf.absolutePath)
             .redirectErrorStream(true)
         pb.environment()["XRAY_LOCATION_ASSET"] = ctx.filesDir.absolutePath
-        val proc = pb.start()
-        // 把输出读掉，避免管道写满阻塞
-        Thread { try { val b = ByteArray(4096); while (proc.inputStream.read(b) >= 0) { } } catch (_: Exception) {} }
-            .apply { isDaemon = true }.start()
+        val proc = try { pb.start() } catch (e: Exception) {
+            cf.delete()
+            val m = e.message ?: e.toString()
+            reportError(m)
+            return "Xray 执行失败(${m.take(60)})"
+        }
+        drain(proc, out)
         try {
-            if (!waitPort(port, 3000, proc)) return "Xray 启动失败"
+            if (!waitPort(port, cfg.startupTimeoutMs, proc)) {
+                val msg = synchronized(out) { out.toString() }
+                val code = try { proc.exitValue().toString() } catch (_: Exception) { "未知" }
+                reportError(msg.ifBlank { "Xray 进程提前退出，退出码 $code" })
+                return "Xray 启动失败"
+            }
             val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
 
-            // 真实延迟：经代理请求 generate_204，尝试所有 URL 取最小值（不再因 2 次失败就放弃）
+            // 真实延迟：经代理请求 generate_204，尝试所有 URL 取最小值
             var best = Int.MAX_VALUE
-            for (i in LATENCY_URLS.indices) {
-                val t = httpLatency(LATENCY_URLS[i], proxy)
+            for (u in LATENCY_URLS) {
+                val t = httpLatency(u, proxy)
                 if (t > 0) best = minOf(best, t)
             }
             if (best == Int.MAX_VALUE) return "链路不通"
@@ -240,8 +326,7 @@ object Tester {
             if (n.mbps <= 0) return "测速失败"
             return null
         } finally {
-            proc.destroy()
-            try { if (!proc.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly() } catch (_: Exception) {}
+            stop(proc)
             cf.delete()
         }
     }
@@ -249,9 +334,9 @@ object Tester {
     private fun waitPort(port: Int, timeoutMs: Int, proc: Process): Boolean {
         val end = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < end) {
-            if (!proc.isAlive) return false
             try { Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 100); return true } }
-            catch (_: Exception) { Thread.sleep(50) }
+            catch (_: Exception) { if (!proc.isAlive) return false }
+            Thread.sleep(50)
         }
         return false
     }
@@ -288,7 +373,7 @@ object Tester {
             }
             c.disconnect()
             val sec = maxOf((System.nanoTime() - tStart) / 1e9, 0.1)
-            if (tStart == 0L || total < 200_000) -1.0 else total * 8 / sec / 1_000_000
+            if (tStart == 0L || total < 50_000) -1.0 else total * 8 / sec / 1_000_000
         }
     } catch (_: Exception) { -1.0 }
 }
