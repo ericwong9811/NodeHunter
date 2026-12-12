@@ -1,0 +1,235 @@
+package com.nodehunter.app
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Bundle
+import android.text.InputType
+import android.util.Base64
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+class MainActivity : Activity() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var job: Job? = null
+
+    private lateinit var etTcp: EditText
+    private lateinit var etReal: EditText
+    private lateinit var etMbps: EditText
+    private lateinit var etCount: EditText
+    private lateinit var etSources: EditText
+    private lateinit var btnStart: Button
+    private lateinit var progress: ProgressBar
+    private lateinit var tvStatus: TextView
+    private lateinit var tvLog: TextView
+    private lateinit var tvResult: TextView
+    private lateinit var scroll: ScrollView
+
+    private var plainLinks = ""
+    private val prefs by lazy { getSharedPreferences("nh", MODE_PRIVATE) }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun numField(hint: String, def: String): EditText = EditText(this).apply {
+        this.hint = hint; setText(def)
+        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        textSize = 14f
+    }
+
+    private fun label(t: String) = TextView(this).apply {
+        text = t; textSize = 12f; setTextColor(Color.DKGRAY)
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(36), dp(16), dp(12))
+        }
+        root.addView(TextView(this).apply { text = "节点猎手"; textSize = 24f; setTextColor(Color.BLACK) })
+        root.addView(TextView(this).apply {
+            text = "抓取公开节点 → TCP 初筛 → 内置 Xray 真实链路测延迟/下行 → 输出合格节点订阅包。请先关闭手机上其它 VPN/代理，用国内网络直连测试。"
+            textSize = 12f; setTextColor(Color.GRAY)
+        })
+
+        val labels = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        labels.addView(label("TCP≤ms")); labels.addView(label("真实延迟≤ms"))
+        labels.addView(label("下行≥Mbps")); labels.addView(label("节点数"))
+        root.addView(labels)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        etTcp = numField("200", prefs.getString("tcp", "200")!!)
+        etReal = numField("200", prefs.getString("real", "200")!!)
+        etMbps = numField("5", prefs.getString("mbps", "5")!!)
+        etCount = numField("50", prefs.getString("count", "50")!!)
+        listOf(etTcp, etReal, etMbps, etCount).forEach { row.addView(it) }
+        root.addView(row)
+
+        root.addView(TextView(this).apply { text = "订阅源（每行一个，可自行增删）"; textSize = 12f; setTextColor(Color.DKGRAY) })
+        etSources = EditText(this).apply {
+            textSize = 10f; minLines = 2; maxLines = 4
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setText(prefs.getString("sources", null) ?: Sources.DEFAULT.joinToString("\n"))
+        }
+        root.addView(etSources)
+
+        btnStart = Button(this).apply { text = "开始抓取并测速"; setOnClickListener { toggle() } }
+        root.addView(btnStart)
+
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        root.addView(progress)
+        tvStatus = TextView(this).apply { textSize = 13f; setTextColor(Color.BLACK); text = "就绪" }
+        root.addView(tvStatus)
+
+        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        fun b(t: String, f: () -> Unit) = Button(this).apply {
+            text = t; textSize = 12f; setOnClickListener { f() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btns.addView(b("复制订阅") { copy(Base64.encodeToString(plainLinks.toByteArray(), Base64.NO_WRAP)) })
+        btns.addView(b("复制链接") { copy(plainLinks) })
+        btns.addView(b("分享") { share() })
+        root.addView(btns)
+
+        tvResult = TextView(this).apply { textSize = 11f; setTextColor(Color.parseColor("#1B5E20")); setTextIsSelectable(true) }
+        tvLog = TextView(this).apply { textSize = 11f; setTextColor(Color.GRAY) }
+        scroll = ScrollView(this)
+        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        inner.addView(tvResult); inner.addView(tvLog)
+        scroll.addView(inner)
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+
+        prefs.getString("last", null)?.let {
+            plainLinks = it
+            tvResult.text = "上次结果：${it.lines().size} 条（点上方按钮复制/分享）"
+        }
+    }
+
+    private fun toggle() {
+        if (job?.isActive == true) { job?.cancel(); return }
+        job = scope.launch { run() }
+    }
+
+    private fun log(s: String) = runOnUiThread {
+        tvLog.append(s + "\n")
+        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+    }
+
+    private fun onVpn(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+
+    private suspend fun run() {
+        if (!Tester.xrayFile(this).exists()) {
+            Toast.makeText(this, "缺少代理核心 libxray.so，请使用 GitHub Actions 编译的 APK", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (onVpn()) {
+            tvStatus.text = "检测到手机正在使用 VPN/代理：测速结果不代表国内直连，请先关闭后重试"
+            return
+        }
+        val cfg = Config(
+            maxTcpMs = etTcp.text.toString().toIntOrNull() ?: 200,
+            maxRealMs = etReal.text.toString().toIntOrNull() ?: 200,
+            minMbps = etMbps.text.toString().toDoubleOrNull() ?: 5.0,
+            target = (etCount.text.toString().toIntOrNull() ?: 50).coerceIn(1, 500),
+        )
+        val sources = etSources.text.toString().lines().map { it.trim() }.filter { it.startsWith("http") }
+        prefs.edit().putString("tcp", etTcp.text.toString()).putString("real", etReal.text.toString())
+            .putString("mbps", etMbps.text.toString()).putString("count", etCount.text.toString())
+            .putString("sources", etSources.text.toString()).apply()
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        btnStart.text = "停止"
+        tvLog.text = ""; tvResult.text = ""; plainLinks = ""
+        val found = ArrayList<Node>()
+        try {
+            // 1 抓取
+            tvStatus.text = "① 抓取订阅源…"; progress.isIndeterminate = true
+            val (nodes, okSrc) = Sources.fetchAll(sources) { log(it) }
+            progress.isIndeterminate = false
+            if (nodes.isEmpty()) { tvStatus.text = "没有抓到节点（$okSrc 个源成功）。检查网络或换订阅源"; return }
+            log("共解析出 ${nodes.size} 个可测节点")
+
+            // 2 TCP
+            val cand = Tester.tcpStage(nodes, cfg) { d, t ->
+                runOnUiThread { tvStatus.text = "② TCP 初筛 $d/$t"; progress.progress = d * 100 / t }
+            }
+            log("TCP≤${cfg.maxTcpMs}ms：${cand.size} 个")
+            if (cand.isEmpty()) { tvStatus.text = "没有节点通过 TCP 初筛，可放宽阈值"; return }
+
+            // 3 真实链路
+            val res = Tester.realStage(this, cand, cfg,
+                onProgress = { d, t, p ->
+                    runOnUiThread { tvStatus.text = "③ 真实测速 $d/$t，已合格 $p/${cfg.target}"; progress.progress = d * 100 / t }
+                },
+                onPass = { n ->
+                    found.add(n)
+                    log("✔ ${n.protocol} ${n.host}:${n.port}  ${n.realMs}ms  ${"%.1f".format(n.mbps)}Mbps")
+                })
+            finish(res)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 用户点停止：保留已测到的合格节点
+            finish(found.sortedByDescending { it.mbps }, stopped = true)
+            throw e
+        } catch (e: Exception) {
+            tvStatus.text = "出错：${e.message}"
+        } finally {
+            btnStart.text = "开始抓取并测速"
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun finish(res: List<Node>, stopped: Boolean = false) {
+        val links = res.mapIndexed { i, n ->
+            n.shareLink("NH-%02d-%dms-%.0fMbps".format(i + 1, n.realMs, n.mbps))
+        }
+        plainLinks = links.joinToString("\n")
+        if (plainLinks.isNotEmpty()) prefs.edit().putString("last", plainLinks).apply()
+        tvStatus.text = (if (stopped) "已停止，" else "完成，") +
+                "合格节点 ${res.size} 个（延迟≤${etReal.text}ms 且 下行≥${etMbps.text}Mbps）"
+        tvResult.text = plainLinks
+        progress.progress = 100
+    }
+
+    private fun copy(text: String) {
+        if (text.isEmpty()) { Toast.makeText(this, "还没有结果", Toast.LENGTH_SHORT).show(); return }
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            .setPrimaryClip(ClipData.newPlainText("nodes", text))
+        Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun share() {
+        if (plainLinks.isEmpty()) { Toast.makeText(this, "还没有结果", Toast.LENGTH_SHORT).show(); return }
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, plainLinks)
+        }, "分享节点"))
+    }
+
+    override fun onDestroy() { scope.cancel(); super.onDestroy() }
+}
