@@ -22,7 +22,6 @@ import java.net.Socket
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class Config(
@@ -61,6 +60,14 @@ object Tester {
             .distinct()
             .joinToString(" | ")
             .take(500)
+
+    /** 把「HTTP 层异常」与「Xray 核心日志」拼成一行可读的失败详情。 */
+    private fun detailOf(httpMsg: String, coreMsg: String, fallback: String): String {
+        val parts = ArrayList<String>()
+        if (httpMsg.isNotBlank()) parts.add("HTTP: " + httpMsg.take(120))
+        if (coreMsg.isNotBlank()) parts.add("核心: " + coreMsg.take(200))
+        return if (parts.isEmpty()) fallback else parts.joinToString("；")
+    }
 
     private fun isIp(s: String): Boolean =
         s.matches(Regex("""\d+\.\d+\.\d+\.\d+""")) || s.contains(':')
@@ -212,6 +219,37 @@ object Tester {
         try { proc.outputStream.close() } catch (_: Exception) {}
     }
 
+    /**
+     * 通过本地代理端口向 host:destPort 发 HTTP CONNECT，返回已打通的 socket。
+     * Xray 的 http 入站会先真正拨号到目标，成功后才回 200，
+     * 所以这一步的结果能直接区分「节点打不通目标」和「代理层/HTTP 库的问题」。
+     */
+    private fun connectTunnel(localPort: Int, host: String, destPort: Int, timeoutMs: Int): Socket {
+        val s = Socket()
+        try {
+            s.connect(InetSocketAddress("127.0.0.1", localPort), timeoutMs)
+            s.soTimeout = timeoutMs
+            val req = "CONNECT $host:$destPort HTTP/1.1\r\nHost: $host:$destPort\r\n\r\n"
+            s.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+            s.getOutputStream().flush()
+            val sb = StringBuilder()
+            val ins = s.getInputStream()
+            while (true) {
+                val b = ins.read()
+                if (b < 0) throw Exception("代理未回包就断开")
+                sb.append(b.toChar())
+                if (sb.length >= 4 && sb.endsWith("\r\n\r\n")) break
+                if (sb.length > 2048) throw Exception("代理响应异常")
+            }
+            val first = sb.lineSequence().firstOrNull()?.trim().orEmpty()
+            if (!first.contains(" 200")) throw Exception(first.ifBlank { "CONNECT 无状态行" })
+            return s
+        } catch (e: Exception) {
+            try { s.close() } catch (_: Exception) {}
+            throw e
+        }
+    }
+
     /** 核心自检：用最简单的 http+freedom 配置启动一次 Xray，确认内核能被执行并监听端口。 */
     private fun selfCheck(ctx: Context, xray: File, timeoutMs: Int): Pair<Boolean, String> {
         val port = freePort()
@@ -240,6 +278,33 @@ object Tester {
         } finally { cf.delete() }
     }
 
+    /** 系统里是否有其它 VPN 在跑（Hiddify 等）——它会把 Xray 的出站流量一起接管，导致全部测速失败。 */
+    private fun vpnActive(ctx: Context): Boolean = try {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        cm.allNetworks.any { n ->
+            cm.getNetworkCapabilities(n)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    } catch (_: Exception) { false }
+
+    /**
+     * 抽样：一半取 TCP 最快的，一半在整个候选池里均匀抽。
+     * 只取最快会踩坑——大量 Cloudflare 优选 IP（104.x/172.64.x:80/443/2052）RTT 只有 20~40ms，
+     * 但根本不是真代理，会把这批"假快"节点全排到前面，真节点反而测不到。
+     */
+    private fun spread(list: List<Node>, n: Int): List<Node> {
+        if (list.size <= n) return list
+        val fast = list.take(n / 2)
+        val rest = list.drop(list.size / 2)
+        if (rest.isEmpty()) return fast
+        val rnd = java.util.Random(20261212L)
+        val pick = LinkedHashSet<Node>()
+        var guard = 0
+        while (pick.size < n - fast.size && guard < n * 60) {
+            pick.add(rest[rnd.nextInt(rest.size)]); guard++
+        }
+        return fast + pick
+    }
+
     suspend fun realStage(
         ctx: Context, candidates: List<Node>, cfg: Config,
         onProgress: (tested: Int, total: Int, passed: Int) -> Unit,
@@ -251,25 +316,32 @@ object Tester {
         xray.setExecutable(true)
 
         // 先自检，能立刻区分"内核根本跑不起来"与"节点配置被拒"
+        if (vpnActive(ctx)) onDiag("⚠ 检测到其它 VPN/代理仍在运行，Xray 出站会被它接管，测速几乎必然全失败。请先关闭 Hiddify / v2rayNG 再测。")
         val (coreOk, coreMsg) = selfCheck(ctx, xray, cfg.startupTimeoutMs)
         if (!coreOk) onDiag("核心自检失败：${coreMsg.ifBlank { "Xray 未监听端口" }}")
         else onDiag("核心自检通过")
 
+        // 同一 IP:端口 只留一条（同一台机器重复出现只会浪费测速名额）
+        val uniq = ArrayList<Node>()
+        val seen = HashSet<String>()
+        for (n in candidates) if (seen.add("${n.ip}|${n.port}")) uniq.add(n)
+        if (uniq.size != candidates.size) onDiag("去重后 ${uniq.size} 个（${candidates.size - uniq.size} 个重复 IP:端口 已合并）")
+
         // 测速范围：默认至少 600，目标越多放得越宽（按 TCP 延迟排序，测到目标数就停）
         val limit = if (cfg.maxCandidates > 0) cfg.maxCandidates
-        else maxOf(600, cfg.target * 20).coerceAtMost(candidates.size)
-        val list = candidates.take(limit)
-        onDiag("测速范围：从 ${candidates.size} 个初筛节点中取延迟最低的前 ${list.size} 个（凑满目标即停）")
+        else maxOf(600, cfg.target * 20).coerceAtMost(uniq.size)
+        val list = spread(uniq, limit)
+        onDiag("测速范围：从 ${uniq.size} 个初筛节点中抽样 ${list.size} 个（一半最快 + 一半均匀分布，凑满目标即停）")
         val sem = Semaphore(cfg.workers)
         val tested = AtomicInteger(0)
         val passed = ArrayList<Node>()
         val reasons = HashMap<String, Int>()
         val lock = Any()
-        val errReported = AtomicBoolean(false)
+        val errReported = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
 
         fun reportError(s: String) {
             val m = pickError(s)
-            if (m.isNotBlank() && errReported.compareAndSet(false, true)) onDiag("核心报错：$m")
+            if (m.isNotBlank() && errReported.size < 4 && errReported.add(m)) onDiag("核心报错：$m")
         }
         fun fail(why: String) {
             synchronized(lock) { reasons[why] = (reasons[why] ?: 0) + 1 }
@@ -288,7 +360,7 @@ object Tester {
                             } else if (err != null) {
                                 // 分组统计用简短原因，诊断模式额外打印每个节点的完整报错
                                 fail(err.substringBefore(" :: "))
-                                if (cfg.verbose) onDiag("✗ ${n.protocol} ${n.host}:${n.port} → ${err.substringAfter(" :: ", "")}")
+                                if (cfg.verbose) onDiag("✗ ${n.protocol} ${n.host}:${n.port} → $err")
                             } else fail("未达标(${n.realMs}ms/${"%.1f".format(n.mbps)}Mbps)")
                         } catch (e: CancellationException) { throw e } catch (_: Exception) { fail("异常") }
                         onProgress(tested.incrementAndGet(), list.size, synchronized(lock) { passed.size })
@@ -350,22 +422,47 @@ object Tester {
             }
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
 
-            // 真实延迟：经代理请求 generate_204，尝试所有 URL 取最小值
+            // 先用裸 socket 做一次 CONNECT 探测：Xray 会先真正拨号到目标再回 200，
+            // 所以失败信息（502 / 直接断开 / 超时）比 HttpURLConnection 的模糊异常有用得多。
+            // 探测失败不作为最终结论（避免内核行为差异导致误杀），只作为证据并入失败详情。
+            val t0 = System.nanoTime()
+            var probeErr = ""
+            try {
+                val tunnel = connectTunnel(port, "cp.cloudflare.com", 443, 4000)
+                n.realMs = maxOf(((System.nanoTime() - t0) / 1_000_000).toInt(), 1)
+                try { tunnel.close() } catch (_: Exception) {}
+            } catch (e: Exception) {
+                probeErr = (e.message ?: e.toString()).take(160)
+            }
+
+            // 真实延迟：经代理请求 generate_204，尝试所有 URL 取最小值（记录首个异常原文）
+            val lerr = StringBuilder()
             var best = Int.MAX_VALUE
             for (u in LATENCY_URLS) {
-                val t = httpLatency(u, proxy)
+                val t = httpLatency(u, proxy) { m -> if (lerr.isEmpty()) lerr.append(m) }
                 if (t > 0) best = minOf(best, t)
             }
-            if (best == Int.MAX_VALUE) return "链路不通"
+            if (best == Int.MAX_VALUE) {
+                val xerr = pickError(synchronized(out) { out.toString() })
+                val http = buildString {
+                    if (probeErr.isNotBlank()) append("CONNECT $probeErr")
+                    if (lerr.isNotBlank()) { if (isNotEmpty()) append(" / "); append(lerr) }
+                }
+                return "链路不通 :: " + detailOf(http, xerr, "无异常信息")
+            }
             n.realMs = best
             if (best > cfg.maxRealMs) return "延迟超标"
 
-            // 下行速度
+            // 下行速度（同时记录首个异常原文）
+            val serr = StringBuilder()
             for (su in SPEED_URLS) {
-                val mb = httpSpeed(su, proxy)
+                val mb = httpSpeed(su, proxy) { m -> if (serr.isEmpty()) serr.append(m) }
                 if (mb > 0) { n.mbps = mb; break }
             }
-            if (n.mbps <= 0) return "测速失败"
+            if (n.mbps <= 0) {
+                val xerr = pickError(synchronized(out) { out.toString() })
+                return "测速失败 :: " + detailOf(serr.toString(), xerr, "下载无数据")
+            }
             return null
         } finally {
             stop(proc)
@@ -383,7 +480,7 @@ object Tester {
         return false
     }
 
-    private fun httpLatency(url: String, proxy: Proxy): Int = try {
+    private fun httpLatency(url: String, proxy: Proxy, onErr: (String) -> Unit): Int = try {
         val c = URL(url).openConnection(proxy) as HttpURLConnection
         c.connectTimeout = 4000; c.readTimeout = 4000
         c.useCaches = false
@@ -392,15 +489,17 @@ object Tester {
         val code = c.responseCode
         val ms = ((System.nanoTime() - t0) / 1_000_000).toInt()
         c.disconnect()
-        if (code in 200..204) maxOf(ms, 1) else -1
-    } catch (_: Exception) { -1 }
+        if (code in 200..204) maxOf(ms, 1) else { onErr("HTTP $code"); -1 }
+    } catch (e: Exception) {
+        onErr((e.message ?: e.javaClass.simpleName).take(120)); -1
+    }
 
     /** 下载最多 6 秒，从收到首字节开始计时，返回 Mbps */
-    private fun httpSpeed(url: String, proxy: Proxy): Double = try {
+    private fun httpSpeed(url: String, proxy: Proxy, onErr: (String) -> Unit): Double = try {
         val c = URL(url).openConnection(proxy) as HttpURLConnection
         c.connectTimeout = 5000; c.readTimeout = 5000
         c.useCaches = false
-        if (c.responseCode != 200) { c.disconnect(); -1.0 } else {
+        if (c.responseCode != 200) { c.disconnect(); onErr("HTTP ${c.responseCode}"); -1.0 } else {
             val buf = ByteArray(64 * 1024)
             var total = 0L
             var tStart = 0L
@@ -415,7 +514,11 @@ object Tester {
             }
             c.disconnect()
             val sec = maxOf((System.nanoTime() - tStart) / 1e9, 0.1)
-            if (tStart == 0L || total < 50_000) -1.0 else total * 8 / sec / 1_000_000
+            if (tStart == 0L) { onErr("无数据流"); -1.0 }
+            else if (total < 50_000) { onErr("仅收到 ${total / 1024}KB"); -1.0 }
+            else total * 8 / sec / 1_000_000
         }
-    } catch (_: Exception) { -1.0 }
+    } catch (e: Exception) {
+        onErr((e.message ?: e.javaClass.simpleName).take(120)); -1.0
+    }
 }
