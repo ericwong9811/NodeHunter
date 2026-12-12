@@ -1,4 +1,4 @@
- package com.nodehunter.app
+package com.nodehunter.app
 
 import android.content.Context
 import kotlinx.coroutines.CancellationException
@@ -62,8 +62,11 @@ object Tester {
             .take(500)
 
     /** 把多行输出压成一行，便于在手机窄屏日志里完整显示。 */
-    private fun String.oneLine(): String = replace('\n', ' ').replace('\r', ' ')
-        .replace("  ", " ").trim()
+    private fun String.oneLine(): String = replace('\r', '\n')
+        .replace(Regex("""[\u0000-\u0008\u000B\u000C\u000E-\u001F]"""), "")
+        .replace('\n', ' ')
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
 
     /** 把「HTTP 层异常」与「Xray 核心日志」拼成一行可读的失败详情。 */
     private fun detailOf(httpMsg: String, coreMsg: String, fallback: String): String {
@@ -197,9 +200,13 @@ object Tester {
     private fun drain(proc: Process, sink: StringBuilder): Thread = Thread {
         try {
             val b = ByteArray(2048)
-            while (proc.inputStream.read(b) >= 0) {
+            while (true) {
+                val n = proc.inputStream.read(b)
+                if (n < 0) break
+                // 必须按实际读取长度取字符串：之前整体转 String(b)，
+                // 缓冲区没填满时尾部全是 NUL，日志里就出现一大串看不见的空白。
                 synchronized(sink) {
-                    if (sink.length < 16384) sink.append(String(b, Charsets.UTF_8))
+                    if (sink.length < 16384) sink.append(String(b, 0, n, Charsets.UTF_8))
                 }
             }
         } catch (_: Exception) {}
