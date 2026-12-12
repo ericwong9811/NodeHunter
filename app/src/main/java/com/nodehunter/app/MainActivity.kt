@@ -37,7 +37,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -61,6 +65,11 @@ class MainActivity : Activity() {
     private var plainLinks = ""
     // TCP 初筛通过的原始分享链接（换行分隔），用于整合成订阅包
     private var prescreenLinks = ""
+    // 节点清单用：本轮合格节点 / 本轮 TCP 可通节点
+    private var lastPassed: List<Node> = emptyList()
+    private var lastCand: List<Node> = emptyList()
+    // IP → 国家代码缓存（ip-api 批量查询结果）
+    private val geoCache = HashMap<String, String>()
     private val prefs by lazy { getSharedPreferences("nh", MODE_PRIVATE) }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -280,17 +289,16 @@ class MainActivity : Activity() {
             text = t; textSize = 12f; setOnClickListener { f() }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        btns.addView(b("复制订阅") { copy(Base64.encodeToString(plainLinks.toByteArray(), Base64.NO_WRAP)) })
+        // 按钮精简：原来「复制订阅 / 复制链接 / 分享」三个做的是同一件事（导出 plainLinks），
+        // 合并成一个「导出合格」菜单；「初筛订阅」保留（导出 TCP 初筛那批）。
+        btns.addView(b("节点清单") { showNodeList() })
+        btns.addView(b("导出合格") { exportResult() })
         btns.addView(b("初筛订阅") { exportPrescreen() })
-        btns.addView(b("复制链接") { copy(plainLinks) })
-        btns.addView(b("分享") { share() })
         root.addView(btns)
 
-        // 日志操作：日志经常长过一屏，做成可复制 / 可全屏看 / 可清空
+        // 日志操作同样合并：「复制 / 存txt / 全屏」收进「导出日志」菜单
         val logBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        logBtns.addView(b("复制日志") { copy(fullLog(), "已复制完整日志，可直接粘贴发出") })
-        logBtns.addView(b("存为txt") { exportLogTxt() })
-        logBtns.addView(b("全屏日志") { showLogDialog() })
+        logBtns.addView(b("导出日志") { exportLogMenu() })
         logBtns.addView(b("清空日志") { tvLog.text = ""; tvResult.text = "" })
         root.addView(logBtns)
 
@@ -385,6 +393,7 @@ class MainActivity : Activity() {
             }
             log("TCP≤${cfg.maxTcpMs}ms：${cand.size} 个")
             if (cand.isEmpty()) { tvStatus.text = "没有节点通过 TCP 初筛，可放宽阈值"; return }
+            lastCand = cand
 
             // 初筛订阅包：把所有通过 TCP 初筛的节点整合成标准订阅内容。
             // 在 Xray 真实测速之前就生成，后续阶段失败/被停止也不影响导出。
@@ -416,6 +425,7 @@ class MainActivity : Activity() {
     }
 
     private fun finish(res: List<Node>, stopped: Boolean = false, diag: Boolean = false) {
+        lastPassed = res
         val links = res.mapIndexed { i, n ->
             n.shareLink("NH-%02d-%dms-%.0fMbps".format(i + 1, n.realMs, n.mbps))
         }
@@ -556,6 +566,120 @@ class MainActivity : Activity() {
             builder.show()
         } catch (e: Exception) {
             Toast.makeText(this, "保存失败：" + (e.message ?: e.toString()), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 导出合格节点（合并了原「复制订阅 / 复制链接 / 分享」三个按钮） */
+    private fun exportResult() {
+        if (plainLinks.isEmpty()) {
+            Toast.makeText(this, "还没有合格节点，先跑一次测速", Toast.LENGTH_SHORT).show(); return
+        }
+        val n = plainLinks.lines().count { it.isNotBlank() }
+        AlertDialog.Builder(this)
+            .setTitle("导出合格节点（$n 个）")
+            .setItems(arrayOf("复制 Base64 订阅（导入 Hiddify / v2rayNG）", "复制明文链接", "分享明文链接")) { _, which ->
+                when (which) {
+                    0 -> copy(Base64.encodeToString(plainLinks.toByteArray(), Base64.NO_WRAP), "已复制订阅内容（$n 个）")
+                    1 -> copy(plainLinks, "已复制 $n 条明文链接")
+                    2 -> shareText(plainLinks, "分享节点")
+                }
+            }.show()
+    }
+
+    /** 导出日志（合并了原「复制日志 / 存为txt / 全屏日志」三个按钮） */
+    private fun exportLogMenu() {
+        if (fullLog().isBlank()) {
+            Toast.makeText(this, "还没有日志，先跑一次测试", Toast.LENGTH_SHORT).show(); return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("导出日志")
+            .setItems(arrayOf("复制全文到剪贴板", "存为 txt 文件", "全屏查看")) { _, which ->
+                when (which) {
+                    0 -> copy(fullLog(), "已复制完整日志，可直接粘贴发出")
+                    1 -> exportLogTxt()
+                    2 -> showLogDialog()
+                }
+            }.show()
+    }
+
+    /** 把 IP 批量换成国家代码：ip-api 免费批量接口，一次最多 100 个 */
+    private suspend fun lookupGeo(ips: List<String>) = withContext(Dispatchers.IO) {
+        val todo = ips.map { it.trim() }.filter { it.isNotEmpty() && !geoCache.containsKey(it) }.distinct()
+        todo.chunked(100).forEach { chunk ->
+            try {
+                val body = JSONArray(chunk).toString()
+                val c = URL("http://ip-api.com/batch?fields=query,countryCode").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.doOutput = true
+                c.connectTimeout = 6000
+                c.readTimeout = 6000
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write(body.toByteArray()) }
+                val txt = c.inputStream.bufferedReader().use { it.readText() }
+                c.disconnect()
+                val arr = JSONArray(txt)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val q = o.optString("query")
+                    if (q.isNotBlank()) geoCache[q] = o.optString("countryCode")
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    /** 国家代码 → 国旗 emoji；查不到就显示白旗，不编造 */
+    private fun flag(ip: String): String {
+        val cc = geoCache[ip]?.uppercase().orEmpty()
+        if (cc.length != 2 || !cc.all { it in 'A'..'Z' }) return "🏳"
+        val a = 0x1F1E6 + (cc[0] - 'A')
+        val b = 0x1F1E6 + (cc[1] - 'A')
+        return String(Character.toChars(a)) + String(Character.toChars(b))
+    }
+
+    /** 节点清单：地址、端口、协议、延迟/下行，带国旗 */
+    private fun showNodeList() {
+        val passed = lastPassed
+        val list = if (passed.isNotEmpty()) passed else lastCand
+        if (list.isEmpty()) {
+            Toast.makeText(this, "还没有节点，先跑一次抓取", Toast.LENGTH_SHORT).show(); return
+        }
+        val okMode = passed.isNotEmpty()
+        val tv = TextView(this).apply {
+            textSize = 12f; setTextColor(Color.parseColor("#222222")); setTextIsSelectable(true)
+            setPadding(dp(14), dp(10), dp(14), dp(10)); text = "正在解析归属地…"
+        }
+        val sv = ScrollView(this).apply { addView(tv) }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(
+                if (okMode) "可连接节点 ${list.size} 个（真实链路合格）"
+                else "可连接节点 ${list.size} 个（仅 TCP 可通）"
+            )
+            .setView(sv)
+            .setPositiveButton("复制清单") { _, _ -> }
+            .setNegativeButton("关闭", null)
+            .create()
+        dlg.setOnShowListener {
+            // 按钮点了不关窗，方便复制完继续看
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                copy(tv.text.toString(), "已复制节点清单")
+            }
+        }
+        dlg.show()
+        scope.launch {
+            lookupGeo(list.map { if (it.ip.isBlank()) it.host else it.ip })
+            val sb = StringBuilder()
+            list.forEachIndexed { i, n ->
+                val ip = if (n.ip.isBlank()) n.host else n.ip
+                val cc = geoCache[ip]?.uppercase().orEmpty()
+                sb.append("%2d. %s %s  %s:%d  %s".format(
+                    i + 1, flag(ip), if (cc.isBlank()) "??" else cc, n.host, n.port, n.protocol))
+                if (n.realMs in 1 until Int.MAX_VALUE) sb.append("  ${n.realMs}ms")
+                if (n.mbps > 0) sb.append("  ${"%.1f".format(n.mbps)}Mbps")
+                else if (n.tcpMs >= 0) sb.append("  TCP ${n.tcpMs}ms")
+                sb.append("\n")
+            }
+            if (!okMode) sb.append("\n（这批只过了 TCP 初筛，还没过硬测；「快速诊断」可以看它们为什么没通过）")
+            tv.text = sb.toString()
         }
     }
 
