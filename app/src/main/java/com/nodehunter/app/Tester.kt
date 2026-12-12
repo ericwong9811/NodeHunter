@@ -61,6 +61,10 @@ object Tester {
             .joinToString(" | ")
             .take(500)
 
+    /** 把多行输出压成一行，便于在手机窄屏日志里完整显示。 */
+    private fun String.oneLine(): String = replace('\n', ' ').replace('\r', ' ')
+        .replace("  ", " ").trim()
+
     /** 把「HTTP 层异常」与「Xray 核心日志」拼成一行可读的失败详情。 */
     private fun detailOf(httpMsg: String, coreMsg: String, fallback: String): String {
         val parts = ArrayList<String>()
@@ -338,6 +342,7 @@ object Tester {
         val reasons = HashMap<String, Int>()
         val lock = Any()
         val errReported = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+        val dumps = AtomicInteger(0)
 
         fun reportError(s: String) {
             val m = pickError(s)
@@ -354,7 +359,8 @@ object Tester {
                         ensureActive()
                         val full = synchronized(lock) { passed.size >= cfg.target }
                         if (!full) try {
-                            val err = testOne(ctx, xray, n, cfg) { reportError(it) }
+                            val err = testOne(ctx, xray, n, cfg, { reportError(it) },
+                                { if (cfg.verbose) onDiag(it) }, dumps)
                             if (err == null && n.realMs in 1..cfg.maxRealMs && n.mbps >= cfg.minMbps) {
                                 synchronized(lock) { if (passed.size < cfg.target) { passed.add(n); onPass(n) } }
                             } else if (err != null) {
@@ -382,6 +388,8 @@ object Tester {
     private fun testOne(
         ctx: Context, xray: File, n: Node, cfg: Config,
         reportError: (String) -> Unit,
+        diag: (String) -> Unit = {},
+        dumps: AtomicInteger = AtomicInteger(0),
     ): String? {
         val outbound = n.buildOutbound(allowInsecure = true) ?: return "不支持的协议/传输"
         val port = freePort()
@@ -413,12 +421,16 @@ object Tester {
         drain(proc, out)
         try {
             if (!waitPort(port, cfg.startupTimeoutMs, proc)) {
-                val raw = synchronized(out) { out.toString() }
-                val code = try { proc.exitValue().toString() } catch (_: Exception) { "未知" }
-                val detail = pickError(raw)
-                reportError(raw.ifBlank { "进程提前退出，退出码 $code" })
-                return if (detail.isBlank()) "Xray 启动失败 :: 无任何输出，退出码 $code"
-                else "Xray 启动失败 :: $detail"
+                val raw = synchronized(out) { out.toString() }.trim()
+                val code = try { proc.exitValue().toString() } catch (_: Exception) { "仍在运行" }
+                reportError(raw)
+                // 前 3 次启动失败：把 Xray 原文和实际写盘的配置全部打出来，
+                // 避免再靠猜。raw 为空说明进程还没吐出东西就退出了（资源/fork 层面）。
+                if (dumps.getAndIncrement() < 3) {
+                    diag("  退出码=$code 监听=${port} 原文=「${raw.oneLine().take(500).ifEmpty { "空（Xray 未输出任何内容）" }}」")
+                    diag("  配置=「${cf.readText().oneLine().take(700)}」")
+                }
+                return "Xray 启动失败"
             }
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
 
