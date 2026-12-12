@@ -321,6 +321,9 @@ object Tester {
         onProgress: (tested: Int, total: Int, passed: Int) -> Unit,
         onPass: (Node) -> Unit,
         onDiag: (String) -> Unit = {},
+        // 真实延迟测出来的节点（隧道真的把流量送到了目标），不管下行是否达标都回调一次。
+        // 「真实测试订阅」就是拿这份数据：TCP 通没有意义，这里才算"真的通"。
+        onLatencyOk: (Node) -> Unit = {},
     ): List<Node> = withContext(Dispatchers.IO) {
         val xray = xrayFile(ctx)
         require(xray.exists()) { "未找到内置代理核心 libxray.so，请使用 GitHub Actions 编译出的 APK" }
@@ -373,7 +376,7 @@ object Tester {
                         val full = synchronized(lock) { passed.size >= cfg.target }
                         if (!full) try {
                             val err = testOne(ctx, xray, n, cfg, { reportError(it) },
-                                { if (cfg.verbose) onDiag(it) }, dumps)
+                                { if (cfg.verbose) onDiag(it) }, dumps, onLatencyOk)
                             if (err == null && n.realMs in 1..cfg.maxRealMs && n.mbps >= cfg.minMbps) {
                                 synchronized(lock) { if (passed.size < cfg.target) { passed.add(n); onPass(n) } }
                             } else if (err != null) {
@@ -500,6 +503,7 @@ object Tester {
         reportError: (String) -> Unit,
         diag: (String) -> Unit = {},
         dumps: AtomicInteger = AtomicInteger(0),
+        onLatencyOk: (Node) -> Unit = {},
     ): String? {
         val outbound = n.buildOutbound(allowInsecure = true) ?: return "不支持的协议/传输"
         val port = freePort()
@@ -572,6 +576,9 @@ object Tester {
                 return "链路不通 :: " + detailOf(http, xerr, "无异常信息")
             }
             n.realMs = best
+            // 到这里说明隧道真的把流量送到了目标（拿到了 204），先把这个事实记下来：
+            // 即使后面下行不达标、或延迟超过阈值，它也是"真的能通"的节点。
+            onLatencyOk(n)
             if (best > cfg.maxRealMs) return "延迟超标"
 
             // 下行速度（同时记录首个异常原文）
