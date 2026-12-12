@@ -1,6 +1,7 @@
 package com.nodehunter.app
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -46,6 +47,8 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
 
     private var plainLinks = ""
+    // TCP 初筛通过的原始分享链接（换行分隔），用于整合成订阅包
+    private var prescreenLinks = ""
     private val prefs by lazy { getSharedPreferences("nh", MODE_PRIVATE) }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -185,6 +188,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         btns.addView(b("复制订阅") { copy(Base64.encodeToString(plainLinks.toByteArray(), Base64.NO_WRAP)) })
+        btns.addView(b("初筛订阅") { exportPrescreen() })
         btns.addView(b("复制链接") { copy(plainLinks) })
         btns.addView(b("分享") { share() })
         root.addView(btns)
@@ -211,6 +215,7 @@ class MainActivity : Activity() {
         setContentView(root)
 
         loadSources(prefs.getString("sources", null))
+        prefs.getString("prescreen", null)?.let { prescreenLinks = it }
         prefs.getString("last", null)?.let {
             plainLinks = it
             tvResult.text = "上次结果：${it.lines().size} 条（点上方按钮复制/分享）"
@@ -256,7 +261,7 @@ class MainActivity : Activity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         btnStart.text = "停止"
-        tvLog.text = ""; tvResult.text = ""; plainLinks = ""
+        tvLog.text = ""; tvResult.text = ""; plainLinks = ""; prescreenLinks = ""
         val found = ArrayList<Node>()
         try {
             // 1 抓取
@@ -272,6 +277,12 @@ class MainActivity : Activity() {
             }
             log("TCP≤${cfg.maxTcpMs}ms：${cand.size} 个")
             if (cand.isEmpty()) { tvStatus.text = "没有节点通过 TCP 初筛，可放宽阈值"; return }
+
+            // 初筛订阅包：把所有通过 TCP 初筛的节点整合成标准订阅内容。
+            // 在 Xray 真实测速之前就生成，后续阶段失败/被停止也不影响导出。
+            prescreenLinks = cand.joinToString("\n") { it.raw }
+            prefs.edit().putString("prescreen", prescreenLinks).apply()
+            log("初筛订阅包已就绪：${cand.size} 个节点（点「初筛订阅」导出，可导入 Hiddify / v2rayNG）")
 
             // 3 真实链路
             val res = Tester.realStage(this, cand, cfg,
@@ -327,12 +338,32 @@ class MainActivity : Activity() {
         Toast.makeText(this, "已在顶部添加 ${add.size} 条", Toast.LENGTH_SHORT).show()
     }
 
-    private fun share() {
-        if (plainLinks.isEmpty()) { Toast.makeText(this, "还没有结果", Toast.LENGTH_SHORT).show(); return }
-        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, plainLinks)
-        }, "分享节点"))
+    /** 把 TCP 初筛通过的节点整合成订阅包并导出 */
+    private fun exportPrescreen() {
+        if (prescreenLinks.isEmpty()) {
+            Toast.makeText(this, "还没有初筛结果，请先跑一次测试", Toast.LENGTH_SHORT).show(); return
+        }
+        val count = prescreenLinks.lines().size
+        val b64 = Base64.encodeToString(prescreenLinks.toByteArray(), Base64.NO_WRAP)
+        AlertDialog.Builder(this)
+            .setTitle("初筛订阅包（$count 个节点）")
+            .setItems(arrayOf("复制 Base64 订阅内容", "复制明文链接列表", "分享明文链接")) { _, which ->
+                when (which) {
+                    0 -> copy(b64, "已复制订阅内容（$count 个），可在 Hiddify / v2rayNG 里选「从剪贴板导入」")
+                    1 -> copy(prescreenLinks, "已复制 $count 条明文链接")
+                    2 -> shareText(prescreenLinks, "分享初筛订阅")
+                }
+            }.show()
     }
+
+    private fun shareText(text: String, title: String) {
+        if (text.isEmpty()) { Toast.makeText(this, "还没有结果", Toast.LENGTH_SHORT).show(); return }
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text)
+        }, title))
+    }
+
+    private fun share() = shareText(plainLinks, "分享节点")
 
     override fun onDestroy() { scope.cancel(); super.onDestroy() }
 }
