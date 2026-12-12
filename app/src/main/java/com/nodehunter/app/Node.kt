@@ -76,6 +76,7 @@ class Node(
         return o
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun buildStream(allowInsecure: Boolean): JSONObject? {
         val net = (params["net"]?.ifBlank { null } ?: "tcp").lowercase()
         val hostHdr = params["host"].orEmpty()
@@ -137,9 +138,11 @@ class Node(
                 params["alpn"]?.takeIf { it.isNotBlank() }?.let {
                     t.put("alpn", JSONArray(it.split(",")))
                 }
-                // 免费节点多为自签/域名与证书不匹配，严格校验会全部握手失败。
-                // 测速场景下放宽（用户仅用于连通性/速度筛选，不承载敏感数据）。
-                if (allowInsecure) t.put("allowInsecure", true)
+                // 注意：Xray 26 已彻底移除 allowInsecure，写进配置会被内核在载入阶段直接拒绝：
+                //   common/errors: The feature "allowInsecure" has been removed and migrated to
+                //   "pinnedPeerCertSha256"(pcs) and "verifyPeerCertByName"(vcn)
+                // 所以这里不能再输出该字段（保留 allowInsecure 参数只为不改调用方语义）。
+                // 代价是自签/域名与证书不符的节点会握手失败——这类节点本身也不可用。
                 st.put("tlsSettings", t)
             }
             "reality" -> {
