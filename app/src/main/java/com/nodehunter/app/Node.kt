@@ -143,13 +143,18 @@ class Node(
                 st.put("tlsSettings", t)
             }
             "reality" -> {
+                // reality 必须有真实 serverName 与 publicKey；写成空串会被 Xray 在加载配置时直接拒绝，
+                // 表现为"启动失败"且信息含糊。这类节点本身就不可用，明确归到"不支持"更利于统计。
+                val sn = sni?.takeIf { it.isNotBlank() } ?: return null
+                val pbk = params["pbk"]?.takeIf { it.isNotBlank() } ?: return null
                 st.put("security", "reality")
-                st.put("realitySettings", JSONObject()
-                    .put("serverName", sni ?: "")
-                    .put("fingerprint", params["fp"]?.ifBlank { "chrome" } ?: "chrome")
-                    .put("publicKey", params["pbk"] ?: return null)
-                    .put("shortId", params["sid"] ?: "")
-                    .put("spiderX", params["spx"] ?: ""))
+                val r = JSONObject()
+                    .put("serverName", sn)
+                    .put("fingerprint", params["fp"]?.takeIf { it.isNotBlank() } ?: "chrome")
+                    .put("publicKey", pbk)
+                params["sid"]?.takeIf { it.isNotBlank() }?.let { r.put("shortId", it) }
+                params["spx"]?.takeIf { it.isNotBlank() }?.let { r.put("spiderX", it) }
+                st.put("realitySettings", r)
             }
             "none", "" -> {}
             else -> return null
