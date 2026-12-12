@@ -72,11 +72,11 @@ class Node(
             else -> return null
         }
         o.put("settings", settings)
-        o.put("streamSettings", buildStream() ?: return null)
+        o.put("streamSettings", buildStream(allowInsecure) ?: return null)
         return o
     }
 
-    private fun buildStream(): JSONObject? {
+    private fun buildStream(allowInsecure: Boolean): JSONObject? {
         val net = (params["net"]?.ifBlank { null } ?: "tcp").lowercase()
         val hostHdr = params["host"].orEmpty()
         val path = params["path"].orEmpty()
