@@ -87,7 +87,22 @@ class MainActivity : Activity() {
         listOf(etTcp, etReal, etMbps, etCount).forEach { row.addView(it) }
         root.addView(row)
 
-        root.addView(TextView(this).apply { text = "订阅源（每行一个，可自行增删）"; textSize = 12f; setTextColor(Color.DKGRAY) })
+        val srcHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        srcHeader.addView(TextView(this).apply {
+            text = "订阅源（每行一个，可自行增删）"; textSize = 12f; setTextColor(Color.DKGRAY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        fun smallBtn(t: String, f: () -> Unit) = Button(this).apply {
+            text = t; textSize = 11f; isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(dp(62), dp(34))
+            setOnClickListener { f() }
+        }
+        srcHeader.addView(smallBtn("复制源") { copy(etSources.text.toString(), "订阅源已复制", "订阅源为空") })
+        srcHeader.addView(smallBtn("粘贴") { pasteSources() })
+        root.addView(srcHeader)
         etSources = EditText(this).apply {
             textSize = 10f; minLines = 2; maxLines = 4
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -113,13 +128,25 @@ class MainActivity : Activity() {
         btns.addView(b("分享") { share() })
         root.addView(btns)
 
-        tvResult = TextView(this).apply { textSize = 11f; setTextColor(Color.parseColor("#1B5E20")); setTextIsSelectable(true) }
-        tvLog = TextView(this).apply { textSize = 11f; setTextColor(Color.GRAY) }
-        scroll = ScrollView(this)
-        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tvResult = TextView(this).apply {
+            textSize = 11f; setTextColor(Color.parseColor("#1B5E20")); setTextIsSelectable(true)
+            setPadding(0, 0, 0, dp(6))
+        }
+        tvLog = TextView(this).apply { textSize = 11f; setTextColor(Color.parseColor("#555555")) }
+        scroll = ScrollView(this).apply {
+            fillViewport = true
+            setBackgroundColor(Color.parseColor("#E3E3E3"))
+        }
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#FBFBFB"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
         inner.addView(tvResult); inner.addView(tvLog)
         scroll.addView(inner)
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val lpScroll = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        lpScroll.topMargin = dp(10)
+        root.addView(scroll, lpScroll)
         setContentView(root)
 
         prefs.getString("last", null)?.let {
@@ -217,11 +244,23 @@ class MainActivity : Activity() {
         progress.progress = 100
     }
 
-    private fun copy(text: String) {
-        if (text.isEmpty()) { Toast.makeText(this, "还没有结果", Toast.LENGTH_SHORT).show(); return }
+    private fun copy(text: String, msg: String = "已复制", emptyMsg: String = "还没有结果") {
+        if (text.isEmpty()) { Toast.makeText(this, emptyMsg, Toast.LENGTH_SHORT).show(); return }
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("nodes", text))
-        Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun pasteSources() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val raw = cm.primaryClip?.let { if (it.itemCount > 0) it.getItemAt(0).coerceToText(this).toString() else "" }.orEmpty()
+        val add = raw.lines().map { it.trim() }.filter { it.startsWith("http") }
+        if (add.isEmpty()) { Toast.makeText(this, "剪贴板中没有订阅链接", Toast.LENGTH_SHORT).show(); return }
+        val cur = etSources.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val merged = (cur + add).distinct()
+        etSources.setText(merged.joinToString("\n"))
+        etSources.setSelection(etSources.text.length)
+        Toast.makeText(this, "已粘贴 ${add.size} 条，共 ${merged.size} 条", Toast.LENGTH_SHORT).show()
     }
 
     private fun share() {
