@@ -14,10 +14,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -78,11 +81,33 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
     }
 
-    /** 步进用的方形小按钮（−／＋） */
+    /** 步进按钮：点一下走一步；按住不放先等 0.4s，再每 90ms 连走一步（松手即停） */
     private fun smallBtn(t: String, f: () -> Unit) = Button(this).apply {
         text = t; textSize = 17f; isAllCaps = false; setPadding(0, 0, 0, 0)
         layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
-        setOnClickListener { f() }
+        val handler = Handler(Looper.getMainLooper())
+        var tick: Runnable? = null
+        setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    f()
+                    val r = object : Runnable {
+                        override fun run() { f(); handler.postDelayed(this, 90) }
+                    }
+                    tick = r
+                    handler.postDelayed(r, 420)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    tick?.let { handler.removeCallbacks(it) }
+                    tick = null
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     /**
@@ -93,6 +118,8 @@ class MainActivity : Activity() {
         title: String, field: EditText, unit: String,
         step: Double, min: Double, max: Double,
     ): LinearLayout {
+        // 空值（用户清空过输入框）时按默认值回填，避免日志/配置里出现空白
+        if (field.text.isBlank()) field.setText(field.hint)
         field.layoutParams = LinearLayout.LayoutParams(dp(78), ViewGroup.LayoutParams.WRAP_CONTENT)
         field.textSize = 15f
         field.gravity = Gravity.CENTER
@@ -101,7 +128,8 @@ class MainActivity : Activity() {
             InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
 
         fun bump(dir: Int) {
-            val cur = field.text.toString().toDoubleOrNull() ?: 0.0
+            val def = field.hint.toString().toDoubleOrNull() ?: 0.0
+            val cur = field.text.toString().toDoubleOrNull() ?: def
             val v = (cur + dir * step).coerceIn(min, max)
             val txt = if (step >= 1.0) v.toInt().toString() else String.format(Locale.US, "%.1f", v)
             field.setText(txt)
@@ -325,9 +353,9 @@ class MainActivity : Activity() {
             return
         }
         val cfg = Config(
-            maxTcpMs = etTcp.text.toString().toIntOrNull() ?: 200,
-            maxRealMs = etReal.text.toString().toIntOrNull() ?: 200,
-            minMbps = etMbps.text.toString().toDoubleOrNull() ?: 5.0,
+            maxTcpMs = etTcp.text.toString().toIntOrNull() ?: 400,
+            maxRealMs = etReal.text.toString().toIntOrNull() ?: 600,
+            minMbps = etMbps.text.toString().toDoubleOrNull() ?: 2.0,
             target = if (diag) 500 else (etCount.text.toString().toIntOrNull() ?: 50).coerceIn(1, 500),
             maxCandidates = if (diag) 20 else 0,   // 诊断模式只测 20 个，逐个打印报错原文
             verbose = diag,
@@ -445,6 +473,10 @@ class MainActivity : Activity() {
         append(tvLog.text)
     }
 
+    /** 取输入框的有效值：空则回退到默认（与 Config 的默认值保持一致） */
+    private fun eff(e: EditText, def: String): String =
+        e.text.toString().ifBlank { e.hint?.toString()?.ifBlank { def } ?: def }
+
     /** 全屏查看日志：手机上一屏放不下长日志，这里给一个可滚动、可选择的视图 */
     private fun showLogDialog() {
         val text = fullLog()
@@ -477,8 +509,9 @@ class MainActivity : Activity() {
         val head = buildString {
             append("节点猎手 · 运行日志\n")
             append("生成时间：").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now)).append("\n")
-            append("阈值：TCP≤").append(etTcp.text).append("ms  真实延迟≤").append(etReal.text)
-                .append("ms  下行≥").append(etMbps.text).append("Mbps  目标 ").append(etCount.text).append(" 个\n")
+            append("阈值：TCP≤").append(eff(etTcp, "400")).append("ms  真实延迟≤").append(eff(etReal, "600"))
+                .append("ms  下行≥").append(eff(etMbps, "2.0")).append("Mbps  目标 ")
+                .append(eff(etCount, "50")).append(" 个\n")
             append("机型：").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
                 .append(" / Android ").append(Build.VERSION.RELEASE).append("\n")
             append("----------------------------------------------\n")
