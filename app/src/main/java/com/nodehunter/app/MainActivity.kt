@@ -173,8 +173,17 @@ class MainActivity : Activity() {
         root.addView(srcOps)
         root.addView(space(10))
 
-        btnStart = Button(this).apply { text = "开始抓取并测速"; setOnClickListener { toggle() } }
-        root.addView(btnStart)
+        btnStart = Button(this).apply {
+            text = "开始抓取并测速"; setOnClickListener { toggle(false) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f)
+        }
+        val btnDiag = Button(this).apply {
+            text = "快速诊断"; textSize = 12f; setOnClickListener { toggle(true) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val startRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        startRow.addView(btnStart); startRow.addView(btnDiag)
+        root.addView(startRow)
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
         root.addView(progress)
@@ -222,9 +231,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun toggle() {
+    private fun toggle(diag: Boolean = false) {
         if (job?.isActive == true) { job?.cancel(); return }
-        job = scope.launch { run() }
+        job = scope.launch { run(diag) }
     }
 
     private fun log(s: String) = runOnUiThread {
@@ -238,7 +247,7 @@ class MainActivity : Activity() {
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
-    private suspend fun run() {
+    private suspend fun run(diag: Boolean = false) {
         if (!Tester.xrayFile(this).exists()) {
             Toast.makeText(this, "缺少代理核心 libxray.so，请使用 GitHub Actions 编译的 APK", Toast.LENGTH_LONG).show()
             return
@@ -251,7 +260,9 @@ class MainActivity : Activity() {
             maxTcpMs = etTcp.text.toString().toIntOrNull() ?: 200,
             maxRealMs = etReal.text.toString().toIntOrNull() ?: 200,
             minMbps = etMbps.text.toString().toDoubleOrNull() ?: 5.0,
-            target = (etCount.text.toString().toIntOrNull() ?: 50).coerceIn(1, 500),
+            target = if (diag) 500 else (etCount.text.toString().toIntOrNull() ?: 50).coerceIn(1, 500),
+            maxCandidates = if (diag) 20 else 0,   // 诊断模式只测 20 个，逐个打印报错原文
+            verbose = diag,
         )
         val sources = sourceTexts()
         if (sources.isEmpty()) { tvStatus.text = "没有订阅源，请先粘贴或恢复默认"; return }
@@ -262,6 +273,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         btnStart.text = "停止"
         tvLog.text = ""; tvResult.text = ""; plainLinks = ""; prescreenLinks = ""
+        if (diag) log("诊断模式：只测 TCP 最快的前 20 个节点，逐个输出 Xray 报错原文")
         val found = ArrayList<Node>()
         try {
             // 1 抓取
@@ -294,10 +306,10 @@ class MainActivity : Activity() {
                     log("✔ ${n.protocol} ${n.host}:${n.port}  ${n.realMs}ms  ${"%.1f".format(n.mbps)}Mbps")
                 },
                 onDiag = { log(it) })
-            finish(res)
+            finish(res, diag = diag)
         } catch (e: kotlinx.coroutines.CancellationException) {
             // 用户点停止：保留已测到的合格节点
-            finish(found.sortedByDescending { it.mbps }, stopped = true)
+            finish(found.sortedByDescending { it.mbps }, stopped = true, diag = diag)
             throw e
         } catch (e: Exception) {
             tvStatus.text = "出错：${e.message}"
@@ -307,13 +319,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun finish(res: List<Node>, stopped: Boolean = false) {
+    private fun finish(res: List<Node>, stopped: Boolean = false, diag: Boolean = false) {
         val links = res.mapIndexed { i, n ->
             n.shareLink("NH-%02d-%dms-%.0fMbps".format(i + 1, n.realMs, n.mbps))
         }
         plainLinks = links.joinToString("\n")
         if (plainLinks.isNotEmpty()) prefs.edit().putString("last", plainLinks).apply()
-        tvStatus.text = (if (stopped) "已停止，" else "完成，") +
+        tvStatus.text = if (diag) {
+            "诊断完成：前 20 个节点的完整报错见下方日志"
+        } else (if (stopped) "已停止，" else "完成，") +
                 "合格节点 ${res.size} 个（延迟≤${etReal.text}ms 且 下行≥${etMbps.text}Mbps）"
         tvResult.text = plainLinks
         progress.progress = 100
