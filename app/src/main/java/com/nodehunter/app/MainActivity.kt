@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
@@ -36,7 +37,7 @@ class MainActivity : Activity() {
     private lateinit var etReal: EditText
     private lateinit var etMbps: EditText
     private lateinit var etCount: EditText
-    private lateinit var etSources: EditText
+    private lateinit var sourceList: LinearLayout
     private lateinit var btnStart: Button
     private lateinit var progress: ProgressBar
     private lateinit var tvStatus: TextView
@@ -48,6 +49,10 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("nh", MODE_PRIVATE) }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun space(h: Int) = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(h))
+    }
 
     private fun numField(hint: String, def: String): EditText = EditText(this).apply {
         this.hint = hint; setText(def)
@@ -61,19 +66,61 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
     }
 
+    private fun miniBtn(t: String, f: () -> Unit, w: Int = 54) = Button(this).apply {
+        text = t; textSize = 12f; isAllCaps = false
+        layoutParams = LinearLayout.LayoutParams(dp(w), dp(34))
+        setOnClickListener { f() }
+    }
+
+    /** 一条源 = 一个可编辑输入框 + 删除按钮 */
+    private fun addSourceRow(url: String, prepend: Boolean = false) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(1), 0, dp(1))
+        }
+        val et = EditText(this).apply {
+            setText(url)
+            textSize = 12f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setBackgroundColor(Color.TRANSPARENT)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val del = miniBtn("×", { sourceList.removeView(row) }, 40)
+        row.addView(et); row.addView(del)
+        if (prepend) sourceList.addView(row, 0) else sourceList.addView(row)
+    }
+
+    private fun sourceTexts(): List<String> =
+        (0 until sourceList.childCount).mapNotNull { i ->
+            val row = sourceList.getChildAt(i) as? LinearLayout ?: return@mapNotNull null
+            val et = row.getChildAt(0) as? EditText ?: return@mapNotNull null
+            et.text.toString().trim().takeIf { it.startsWith("http") }
+        }
+
+    private fun loadSources(raw: String?) {
+        sourceList.removeAllViews()
+        val lines = raw?.lines()?.map { it.trim() }?.filter { it.startsWith("http") }
+            ?.ifEmpty { Sources.DEFAULT.toList() } ?: Sources.DEFAULT.toList()
+        lines.forEach { addSourceRow(it) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(36), dp(16), dp(12))
+            setPadding(dp(16), dp(20), dp(16), dp(10))
         }
-        root.addView(TextView(this).apply { text = "节点猎手"; textSize = 24f; setTextColor(Color.BLACK) })
+        root.addView(TextView(this).apply { text = "节点猎手"; textSize = 23f; setTextColor(Color.BLACK) })
+        root.addView(space(4))
         root.addView(TextView(this).apply {
             text = "抓取公开节点 → TCP 初筛 → 内置 Xray 真实链路测延迟/下行 → 输出合格节点订阅包。请先关闭手机上其它 VPN/代理，用国内网络直连测试。"
             textSize = 12f; setTextColor(Color.GRAY)
         })
+        root.addView(space(10))
 
         val labels = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         labels.addView(label("TCP≤ms")); labels.addView(label("真实延迟≤ms"))
@@ -86,29 +133,33 @@ class MainActivity : Activity() {
         etCount = numField("50", prefs.getString("count", "50")!!)
         listOf(etTcp, etReal, etMbps, etCount).forEach { row.addView(it) }
         root.addView(row)
+        root.addView(space(12))
 
         val srcHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         srcHeader.addView(TextView(this).apply {
-            text = "订阅源（每行一个，可自行增删）"; textSize = 12f; setTextColor(Color.DKGRAY)
+            text = "订阅源（可编辑，点 × 删除）"; textSize = 13f; setTextColor(Color.DKGRAY)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        fun smallBtn(t: String, f: () -> Unit) = Button(this).apply {
-            text = t; textSize = 11f; isAllCaps = false
-            layoutParams = LinearLayout.LayoutParams(dp(62), dp(34))
-            setOnClickListener { f() }
-        }
-        srcHeader.addView(smallBtn("复制源") { copy(etSources.text.toString(), "订阅源已复制", "订阅源为空") })
-        srcHeader.addView(smallBtn("粘贴") { pasteSources() })
+        srcHeader.addView(miniBtn("复制", { copy(sourceTexts().joinToString("\n"), "订阅源已复制", "订阅源为空") }, 48))
+        srcHeader.addView(miniBtn("粘贴", { pasteSources() }, 48))
         root.addView(srcHeader)
-        etSources = EditText(this).apply {
-            textSize = 10f; minLines = 2; maxLines = 4
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            setText(prefs.getString("sources", null) ?: Sources.DEFAULT.joinToString("\n"))
-        }
-        root.addView(etSources)
+        root.addView(space(4))
+
+        sourceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val srcScroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#F2F2F2")) }
+        srcScroll.addView(sourceList)
+        root.addView(srcScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(148)))
+        root.addView(space(4))
+
+        val srcOps = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        srcOps.addView(miniBtn("＋ 添加一行", { addSourceRow("") }, 96))
+        srcOps.addView(miniBtn("恢复默认", { loadSources(null) }, 80))
+        srcOps.addView(miniBtn("清空", { sourceList.removeAllViews() }, 60))
+        root.addView(srcOps)
+        root.addView(space(10))
 
         btnStart = Button(this).apply { text = "开始抓取并测速"; setOnClickListener { toggle() } }
         root.addView(btnStart)
@@ -117,6 +168,7 @@ class MainActivity : Activity() {
         root.addView(progress)
         tvStatus = TextView(this).apply { textSize = 13f; setTextColor(Color.BLACK); text = "就绪" }
         root.addView(tvStatus)
+        root.addView(space(6))
 
         val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         fun b(t: String, f: () -> Unit) = Button(this).apply {
@@ -135,11 +187,11 @@ class MainActivity : Activity() {
         tvLog = TextView(this).apply { textSize = 11f; setTextColor(Color.parseColor("#555555")) }
         scroll = ScrollView(this).apply {
             isFillViewport = true
-            setBackgroundColor(Color.parseColor("#E3E3E3"))
+            setBackgroundColor(Color.parseColor("#CFD8DC"))
         }
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#FBFBFB"))
+            setBackgroundColor(Color.WHITE)
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
         inner.addView(tvResult); inner.addView(tvLog)
@@ -149,6 +201,7 @@ class MainActivity : Activity() {
         root.addView(scroll, lpScroll)
         setContentView(root)
 
+        loadSources(prefs.getString("sources", null))
         prefs.getString("last", null)?.let {
             plainLinks = it
             tvResult.text = "上次结果：${it.lines().size} 条（点上方按钮复制/分享）"
@@ -186,10 +239,11 @@ class MainActivity : Activity() {
             minMbps = etMbps.text.toString().toDoubleOrNull() ?: 5.0,
             target = (etCount.text.toString().toIntOrNull() ?: 50).coerceIn(1, 500),
         )
-        val sources = etSources.text.toString().lines().map { it.trim() }.filter { it.startsWith("http") }
+        val sources = sourceTexts()
+        if (sources.isEmpty()) { tvStatus.text = "没有订阅源，请先粘贴或恢复默认"; return }
         prefs.edit().putString("tcp", etTcp.text.toString()).putString("real", etReal.text.toString())
             .putString("mbps", etMbps.text.toString()).putString("count", etCount.text.toString())
-            .putString("sources", etSources.text.toString()).apply()
+            .putString("sources", sources.joinToString("\n")).apply()
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         btnStart.text = "停止"
@@ -254,13 +308,13 @@ class MainActivity : Activity() {
     private fun pasteSources() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val raw = cm.primaryClip?.let { if (it.itemCount > 0) it.getItemAt(0).coerceToText(this).toString() else "" }.orEmpty()
-        val add = raw.lines().map { it.trim() }.filter { it.startsWith("http") }
-        if (add.isEmpty()) { Toast.makeText(this, "剪贴板中没有订阅链接", Toast.LENGTH_SHORT).show(); return }
-        val cur = etSources.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val merged = (cur + add).distinct()
-        etSources.setText(merged.joinToString("\n"))
-        etSources.setSelection(etSources.text.length)
-        Toast.makeText(this, "已粘贴 ${add.size} 条，共 ${merged.size} 条", Toast.LENGTH_SHORT).show()
+        val existing = sourceTexts().toSet()
+        val add = raw.lines().map { it.trim() }
+            .filter { it.startsWith("http") && it !in existing }.distinct()
+        if (add.isEmpty()) { Toast.makeText(this, "剪贴板中没有新的订阅链接", Toast.LENGTH_SHORT).show(); return }
+        // 倒序插到顶部，保持粘贴内容的原有顺序，且新源一眼可见
+        add.asReversed().forEach { addSourceRow(it, prepend = true) }
+        Toast.makeText(this, "已在顶部添加 ${add.size} 条", Toast.LENGTH_SHORT).show()
     }
 
     private fun share() {
