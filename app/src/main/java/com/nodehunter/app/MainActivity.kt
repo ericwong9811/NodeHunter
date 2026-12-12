@@ -134,7 +134,7 @@ class MainActivity : Activity() {
         }
         tvLog = TextView(this).apply { textSize = 11f; setTextColor(Color.parseColor("#555555")) }
         scroll = ScrollView(this).apply {
-            fillViewport = true
+            isFillViewport = true
             setBackgroundColor(Color.parseColor("#E3E3E3"))
         }
         val inner = LinearLayout(this).apply {
