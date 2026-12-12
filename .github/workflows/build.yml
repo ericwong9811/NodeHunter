@@ -1,0 +1,62 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Download Xray core (android arm64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p /tmp/xray app/src/main/jniLibs/arm64-v8a
+          ZIP=/tmp/xray/Xray-android-arm64-v8a.zip
+          # 优先用 gh CLI 下载最新发布；失败则退回 GitHub API + curl
+          if ! gh release download --repo XTLS/Xray-core \
+               --pattern 'Xray-android-arm64-v8a.zip' --dir /tmp/xray; then
+            echo "gh 下载失败，改用 API"
+            URL=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest \
+                  | grep -o 'https://[^"]*Xray-android-arm64-v8a\.zip' | head -1)
+            [ -n "$URL" ] || { echo "未找到 arm64 发布包"; exit 1; }
+            curl -fL "$URL" -o "$ZIP"
+          fi
+          unzip -o "$ZIP" xray -d /tmp/xray
+          cp /tmp/xray/xray app/src/main/jniLibs/arm64-v8a/libxray.so
+          chmod +x app/src/main/jniLibs/arm64-v8a/libxray.so
+          ls -l app/src/main/jniLibs/arm64-v8a
+          test -s app/src/main/jniLibs/arm64-v8a/libxray.so || { echo "libxray.so 为空"; exit 1; }
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK
+        run: |
+          set -e
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK" || { echo "APK 未生成"; exit 1; }
+          ls -l "$APK"
+          # 确认内核确实被打进了 APK
+          unzip -l "$APK" | grep libxray.so || { echo "APK 中缺少 libxray.so"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NodeHunter-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
