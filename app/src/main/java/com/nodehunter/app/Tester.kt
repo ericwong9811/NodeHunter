@@ -337,8 +337,11 @@ object Tester {
         val list = spread(uniq, limit)
         onDiag("测速范围：从 ${uniq.size} 个初筛节点中抽样 ${list.size} 个（一半最快 + 一半均匀分布，凑满目标即停）")
 
-        // 配置自检：用抽样里的第一个节点跑一次内核 -test，直接暴露配置字段是否被拒
-        list.firstOrNull()?.let { onDiag("配置自检：${configCheck(ctx, xray, it)}") }
+        // 配置自检：三种 dns 写法各校验一次，挑出内核接受的那种，再用于全部节点
+        list.firstOrNull()?.let {
+            onDiag("配置自检：${configCheck(ctx, xray, it)}")
+            if (dnsMode == "none") onDiag("⚠ 内核不接受自定义 DNS 段，测速目标域名将走系统 DNS；若大量「链路不通」根源在此")
+        }
         val sem = Semaphore(cfg.workers)
         val tested = AtomicInteger(0)
         val passed = ArrayList<Node>()
@@ -387,26 +390,51 @@ object Tester {
         synchronized(lock) { passed.sortedByDescending { it.mbps } }
     }
 
-    /** 生成单个节点的测速配置：http 入站（把域名交给 Xray 用 DoH 解析）+ DoH + 单出站。 */
-    private fun buildTestConfig(outbound: JSONObject, port: Int): JSONObject = JSONObject()
-        .put("log", JSONObject().put("loglevel", "warning"))
-        .put("dns", JSONObject().put("servers", JSONArray(DOH_SERVERS)))
-        .put("inbounds", JSONArray().put(JSONObject()
-            .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
-            .put("protocol", "http")
-            .put("settings", JSONObject())))
-        .put("outbounds", JSONArray().put(outbound))
+    /**
+     * dns 段有三种写法，不同内核版本接受的 schema 不一样（新版改成 servers:[{address:...}] 的对象形式）。
+     * 先自检挑出内核真正接受的那一种，再用于全部节点——
+     * 否则"内核不认 dns 段"会让每一个节点都在载入配置时被拒（退出码 23），全灭。
+     */
+    private val DNS_MODES = listOf("new", "none", "legacy")
+    @Volatile private var dnsMode: String = "none"
+
+    /** 生成单个节点的测速配置：http 入站（域名交给 Xray 用 DoH 解析）+ DoH + 单出站。 */
+    private fun buildTestConfig(outbound: JSONObject, port: Int, mode: String = dnsMode): JSONObject {
+        val o = JSONObject().put("log", JSONObject().put("loglevel", "warning"))
+        when (mode) {
+            "new" -> o.put("dns", JSONObject()
+                .put("servers", JSONArray()
+                    .put(JSONObject().put("address", DOH_SERVERS[0]))
+                    .put(JSONObject().put("address", DOH_SERVERS[1])))
+                .put("queryStrategy", "UseIPv4"))
+            "legacy" -> o.put("dns", JSONObject().put("servers", JSONArray(DOH_SERVERS)))
+            else -> {}
+        }
+        return o
+            .put("inbounds", JSONArray().put(JSONObject()
+                .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
+                .put("protocol", "http")
+                .put("settings", JSONObject())))
+            .put("outbounds", JSONArray().put(outbound))
+    }
 
     /**
-     * 配置自检：用内核自带的 `-test` 先校验一次配置骨架。
-     * Xray 的退出码 23 就是"配置载入/构建失败"，一次校验即可拿到字段级报错，
-     * 不用等几十个节点逐个启动失败再猜。
+     * 从内核输出里挑出最关键的一句。
+     * 配置报错通常是 `Failed to start: main: failed to load config files: [x] > infra/conf: unknown field …`，
+     * 前面全是包装，真正的字段错在最后一个 "> " 之后——只取这一句，日志再被截断也能看到要害。
      */
-    private fun configCheck(ctx: Context, xray: File, sample: Node): String {
-        val outbound = sample.buildOutbound(allowInsecure = true) ?: return "样本节点无法生成出站配置"
+    private fun keyError(raw: String): String {
+        val one = raw.oneLine().replace(Regex("""^Xray\s.*?anti-censorship\.\s*"""), "")
+        if (one.isBlank()) return ""
+        val key = if (one.contains("failed to load config files")) one.substringAfterLast("> ") else one
+        return key.trim().take(280)
+    }
+
+    /** 写盘后跑一次内核 `-test`，返回 (退出码, 输出原文)。 */
+    private fun testConfig(ctx: Context, xray: File, outbound: JSONObject, mode: String): Pair<String, String> {
         val cf = File(ctx.cacheDir, "nh_check.json")
         return try {
-            cf.writeText(buildTestConfig(outbound, 31555).toString())
+            cf.writeText(buildTestConfig(outbound, 31555, mode).toString())
             // -test 在不同内核版本下的位置不一致，两种写法都试，取第一种真正"校验"了的结果
             val variants = listOf(
                 listOf("-test", "-c", cf.absolutePath),
@@ -420,19 +448,44 @@ object Tester {
                 val out = StringBuilder()
                 val t = drain(p, out)
                 try { p.waitFor(6000, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
-                try { t.join(800) } catch (_: Exception) {}
+                try { t.join(900) } catch (_: Exception) {}
                 code = try { p.exitValue().toString() } catch (_: Exception) { "超时" }
                 stop(p)
                 txt = synchronized(out) { out.toString() }.oneLine()
-                val badUsage = txt.contains("flag provided but not defined") || txt.contains("Incorrect Usage")
-                if (!badUsage) break
+                if (!(txt.contains("flag provided but not defined") || txt.contains("Incorrect Usage"))) break
             }
-            val verdict = if (code == "0") "配置合法" else "配置被拒"
-            "$verdict 退出码=$code 输出=「${txt.take(500).ifBlank { "空" }}」"
+            code to txt
         } catch (e: Exception) {
-            "执行异常：" + (e.message ?: e.toString()).take(120)
+            "?" to ("执行异常：" + (e.message ?: e.toString()))
         } finally { cf.delete() }
     }
+
+    /**
+     * 配置自检：先用三种 dns 写法各校验一次，挑出内核接受的那种；
+     * 若三种都失败，再用纯 freedom 出站测一次——就能区分"骨架非法"和"这个节点配置非法"。
+     */
+    private fun configCheck(ctx: Context, xray: File, sample: Node): String {
+        val outbound = sample.buildOutbound(allowInsecure = true) ?: return "样本节点无法生成出站配置"
+        val lines = ArrayList<String>()
+        var chosen = ""
+        for (mode in DNS_MODES) {
+            val (code, txt) = testConfig(ctx, xray, outbound, mode)
+            val ok = code == "0"
+            lines.add("dns=$mode ${if (ok) "通过" else "被拒($code) " + keyError(txt).ifBlank { "无输出" }}")
+            if (ok) { chosen = mode; break }
+        }
+        if (chosen.isNotBlank()) {
+            dnsMode = chosen
+            return "已选定 dns=$dnsMode；" + lines.joinToString(" | ")
+        }
+        dnsMode = "none"
+        val (fcode, ftxt) = testConfig(ctx, xray, JSONObject().put("tag", "direct").put("protocol", "freedom"), "none")
+        val skeletonOk = fcode == "0"
+        lines.add("纯freedom出站 " + (if (skeletonOk) "通过 → 骨架没问题，是这个节点的配置被拒"
+        else "也被拒($fcode) " + keyError(ftxt).ifBlank { "无输出" }))
+        return "三种 dns 写法都不被接受；" + lines.joinToString(" | ")
+    }
+
 
     /** 返回 null 表示测试成功（结果写入 n）；否则返回失败原因。 */
     private fun testOne(
@@ -473,8 +526,9 @@ object Tester {
                 reportError(raw)
                 // 前 3 次启动失败：把 Xray 原文和实际写盘的配置全部打出来，避免再靠猜。
                 if (dumps.getAndIncrement() < 3) {
-                    diag("  退出码=$code 监听=${port} 原文=「${raw.oneLine().take(600).ifEmpty { "空（Xray 未输出任何内容）" }}」")
-                    diag("  配置=「${runCatching { cf.readText() }.getOrDefault("").oneLine().take(900)}」")
+                    // 「关键报错」放最前面：配置错在最后一个 "> " 之后，先给要害，日志被截断也能看
+                    diag("  退出码=$code 关键报错=「${keyError(raw).ifEmpty { "无（Xray 未输出任何内容）" }}」")
+                    diag("  配置=「${runCatching { cf.readText() }.getOrDefault("").oneLine().take(500)}」")
                 }
                 // 退出码 23 = Xray 载入/构建配置失败（例如 failed to load config files / unknown field），
                 // 与"内核跑不起来"是两码事，单独归类才看得清比例。
