@@ -202,11 +202,22 @@ class MainActivity : Activity() {
         btns.addView(b("分享") { share() })
         root.addView(btns)
 
+        // 日志操作：日志经常长过一屏，做成可复制 / 可全屏看 / 可清空
+        val logBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        logBtns.addView(b("复制日志") { copy(fullLog(), "已复制完整日志，可直接粘贴发出") })
+        logBtns.addView(b("全屏日志") { showLogDialog() })
+        logBtns.addView(b("清空日志") { tvLog.text = ""; tvResult.text = "" })
+        root.addView(logBtns)
+
         tvResult = TextView(this).apply {
             textSize = 11f; setTextColor(Color.parseColor("#1B5E20")); setTextIsSelectable(true)
             setPadding(0, 0, 0, dp(6))
         }
-        tvLog = TextView(this).apply { textSize = 11f; setTextColor(Color.parseColor("#555555")) }
+        tvLog = TextView(this).apply {
+            textSize = 11f; setTextColor(Color.parseColor("#555555"))
+            setTextIsSelectable(true)
+            setOnLongClickListener { copy(fullLog(), "已复制完整日志"); true }
+        }
         scroll = ScrollView(this).apply {
             isFillViewport = true
             setBackgroundColor(Color.parseColor("#CFD8DC"))
@@ -368,6 +379,32 @@ class MainActivity : Activity() {
                     2 -> shareText(prescreenLinks, "分享初筛订阅")
                 }
             }.show()
+    }
+
+    /** 结果区 + 日志区的完整文本（复制 / 全屏查看共用） */
+    private fun fullLog(): String = buildString {
+        val res = tvResult.text.toString()
+        if (res.isNotEmpty()) { append(res); append("\n\n") }
+        append(tvLog.text)
+    }
+
+    /** 全屏查看日志：手机上一屏放不下长日志，这里给一个可滚动、可选择的视图 */
+    private fun showLogDialog() {
+        val text = fullLog()
+        if (text.isEmpty()) { Toast.makeText(this, "还没有日志，先跑一次测试", Toast.LENGTH_SHORT).show(); return }
+        val tv = TextView(this).apply {
+            textSize = 11f; setTextColor(Color.parseColor("#333333"))
+            setTextIsSelectable(true)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        tv.text = text
+        val sv = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this)
+            .setTitle("运行日志（${text.lines().size} 行）")
+            .setView(sv)
+            .setPositiveButton("复制全部") { _, _ -> copy(text, "已复制完整日志") }
+            .setNegativeButton("关闭", null)
+            .show()
     }
 
     private fun shareText(text: String, title: String) {
