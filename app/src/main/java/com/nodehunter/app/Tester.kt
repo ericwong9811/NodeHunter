@@ -194,12 +194,12 @@ object Tester {
     }
 
     /** 读掉 Xray 输出（警告/错误），避免管道写满阻塞，同时留下排障线索。 */
-    private fun drain(proc: Process, sink: StringBuilder) = Thread {
+    private fun drain(proc: Process, sink: StringBuilder): Thread = Thread {
         try {
             val b = ByteArray(2048)
             while (proc.inputStream.read(b) >= 0) {
                 synchronized(sink) {
-                    if (sink.length < 8192) sink.append(String(b, Charsets.UTF_8))
+                    if (sink.length < 16384) sink.append(String(b, Charsets.UTF_8))
                 }
             }
         } catch (_: Exception) {}
@@ -336,6 +336,9 @@ object Tester {
         else maxOf(600, cfg.target * 20).coerceAtMost(uniq.size)
         val list = spread(uniq, limit)
         onDiag("测速范围：从 ${uniq.size} 个初筛节点中抽样 ${list.size} 个（一半最快 + 一半均匀分布，凑满目标即停）")
+
+        // 配置自检：用抽样里的第一个节点跑一次内核 -test，直接暴露配置字段是否被拒
+        list.firstOrNull()?.let { onDiag("配置自检：${configCheck(ctx, xray, it)}") }
         val sem = Semaphore(cfg.workers)
         val tested = AtomicInteger(0)
         val passed = ArrayList<Node>()
@@ -384,6 +387,53 @@ object Tester {
         synchronized(lock) { passed.sortedByDescending { it.mbps } }
     }
 
+    /** 生成单个节点的测速配置：http 入站（把域名交给 Xray 用 DoH 解析）+ DoH + 单出站。 */
+    private fun buildTestConfig(outbound: JSONObject, port: Int): JSONObject = JSONObject()
+        .put("log", JSONObject().put("loglevel", "warning"))
+        .put("dns", JSONObject().put("servers", JSONArray(DOH_SERVERS)))
+        .put("inbounds", JSONArray().put(JSONObject()
+            .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
+            .put("protocol", "http")
+            .put("settings", JSONObject())))
+        .put("outbounds", JSONArray().put(outbound))
+
+    /**
+     * 配置自检：用内核自带的 `-test` 先校验一次配置骨架。
+     * Xray 的退出码 23 就是"配置载入/构建失败"，一次校验即可拿到字段级报错，
+     * 不用等几十个节点逐个启动失败再猜。
+     */
+    private fun configCheck(ctx: Context, xray: File, sample: Node): String {
+        val outbound = sample.buildOutbound(allowInsecure = true) ?: return "样本节点无法生成出站配置"
+        val cf = File(ctx.cacheDir, "nh_check.json")
+        return try {
+            cf.writeText(buildTestConfig(outbound, 31555).toString())
+            // -test 在不同内核版本下的位置不一致，两种写法都试，取第一种真正"校验"了的结果
+            val variants = listOf(
+                listOf("-test", "-c", cf.absolutePath),
+                listOf("run", "-test", "-c", cf.absolutePath),
+            )
+            var code = "?"
+            var txt = ""
+            for (args in variants) {
+                val p = ProcessBuilder(listOf(xray.absolutePath) + args)
+                    .redirectErrorStream(true).start()
+                val out = StringBuilder()
+                val t = drain(p, out)
+                try { p.waitFor(6000, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+                try { t.join(800) } catch (_: Exception) {}
+                code = try { p.exitValue().toString() } catch (_: Exception) { "超时" }
+                stop(p)
+                txt = synchronized(out) { out.toString() }.oneLine()
+                val badUsage = txt.contains("flag provided but not defined") || txt.contains("Incorrect Usage")
+                if (!badUsage) break
+            }
+            val verdict = if (code == "0") "配置合法" else "配置被拒"
+            "$verdict 退出码=$code 输出=「${txt.take(500).ifBlank { "空" }}」"
+        } catch (e: Exception) {
+            "执行异常：" + (e.message ?: e.toString()).take(120)
+        } finally { cf.delete() }
+    }
+
     /** 返回 null 表示测试成功（结果写入 n）；否则返回失败原因。 */
     private fun testOne(
         ctx: Context, xray: File, n: Node, cfg: Config,
@@ -393,18 +443,10 @@ object Tester {
     ): String? {
         val outbound = n.buildOutbound(allowInsecure = true) ?: return "不支持的协议/传输"
         val port = freePort()
-        val conf = JSONObject()
-            .put("log", JSONObject().put("loglevel", "warning"))
-            .put("dns", JSONObject()
-                .put("servers", JSONArray(DOH_SERVERS)))
-            // 用 http inbound 而非 socks：Java 的 HttpURLConnection 走 SOCKS 时会先本地
-            // 解析目标域名（国内被污染 → 代理去连错误 IP，全部"链路不通"）；
-            // 走 HTTP 代理则把域名交给 CONNECT，由 Xray 自己的 DoH 解析，绕开污染。
-            .put("inbounds", JSONArray().put(JSONObject()
-                .put("tag", "in").put("listen", "127.0.0.1").put("port", port)
-                .put("protocol", "http")
-                .put("settings", JSONObject())))
-            .put("outbounds", JSONArray().put(outbound))
+        // 用 http inbound 而非 socks：Java 的 HttpURLConnection 走 SOCKS 时会先本地
+        // 解析目标域名（国内被污染 → 代理去连错误 IP，全部"链路不通"）；
+        // 走 HTTP 代理则把域名交给 CONNECT，由 Xray 自己的 DoH 解析，绕开污染。
+        val conf = buildTestConfig(outbound, port)
         val cf = File(ctx.cacheDir, "xray_$port.json")
         cf.writeText(conf.toString())
 
@@ -418,19 +460,25 @@ object Tester {
             reportError(m)
             return "Xray 执行失败(${m.take(60)})"
         }
-        drain(proc, out)
+        val drainer = drain(proc, out)
         try {
             if (!waitPort(port, cfg.startupTimeoutMs, proc)) {
+                // 进程一退出 waitPort 就返回，但管道里的报错还没被读取线程读完。
+                // 之前这里直接取快照，只抓到版本横幅，真正的配置报错全丢——
+                // 先等进程回收、再等读取线程收尾，才能拿到完整原文。
+                try { proc.waitFor(500, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+                try { drainer.join(900) } catch (_: Exception) {}
                 val raw = synchronized(out) { out.toString() }.trim()
                 val code = try { proc.exitValue().toString() } catch (_: Exception) { "仍在运行" }
                 reportError(raw)
-                // 前 3 次启动失败：把 Xray 原文和实际写盘的配置全部打出来，
-                // 避免再靠猜。raw 为空说明进程还没吐出东西就退出了（资源/fork 层面）。
+                // 前 3 次启动失败：把 Xray 原文和实际写盘的配置全部打出来，避免再靠猜。
                 if (dumps.getAndIncrement() < 3) {
-                    diag("  退出码=$code 监听=${port} 原文=「${raw.oneLine().take(500).ifEmpty { "空（Xray 未输出任何内容）" }}」")
-                    diag("  配置=「${cf.readText().oneLine().take(700)}」")
+                    diag("  退出码=$code 监听=${port} 原文=「${raw.oneLine().take(600).ifEmpty { "空（Xray 未输出任何内容）" }}」")
+                    diag("  配置=「${runCatching { cf.readText() }.getOrDefault("").oneLine().take(900)}」")
                 }
-                return "Xray 启动失败"
+                // 退出码 23 = Xray 载入/构建配置失败（例如 failed to load config files / unknown field），
+                // 与"内核跑不起来"是两码事，单独归类才看得清比例。
+                return if (code == "23") "配置被拒(退出码23)" else "Xray 启动失败"
             }
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
 
