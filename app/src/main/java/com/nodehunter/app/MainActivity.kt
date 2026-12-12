@@ -640,12 +640,8 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    /** 把 IP 批量换成国家代码：ip-api 免费批量接口，一次最多 100 个 */
-    /**
-     * 归属地查询。先用 ip-api 批量接口（明文 HTTP，已在 Manifest 打开 usesCleartextTraffic），
-     * 全部失败时退到 HTTPS 逐个查（ipwho.is），避免"一次接口不通就全是白旗"。
-     */
-    private suspend fun lookupGeo(ips: List<String>) = withContext(Dispatchers.IO) {
+    /** 归属地查询：先批量（HTTP ip-api），全失败再逐个（HTTPS ipwho.is），避免一次不通就全白旗 */
+    private suspend fun lookupGeo(ips: List<String>): Unit = withContext(Dispatchers.IO) {
         val todo = ips.map { it.trim() }.filter { it.isNotEmpty() && !geoCache.containsKey(it) }.distinct()
         if (todo.isEmpty()) return@withContext
         var batchWorked = false
@@ -679,6 +675,7 @@ class MainActivity : Activity() {
         coroutineScope {
             missing.map { ip -> async { sem.withPermit { lookupOne(ip) } } }.awaitAll()
         }
+        Unit
     }
 
     private fun lookupOne(ip: String) {
