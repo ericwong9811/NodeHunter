@@ -15,7 +15,18 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
+      # 不使用 android-actions/setup-android@v3：它在新版 runner 镜像上会因
+      # 找不到已被移除的 'tools' 包而失败（sdkmanager exit code 1）。
+      # ubuntu-latest 已预装 Android SDK，这里只确认环境并接受许可。
+      - name: Check Android SDK
+        run: |
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME" || true
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          fi
 
       - uses: gradle/actions/setup-gradle@v4
         with:
